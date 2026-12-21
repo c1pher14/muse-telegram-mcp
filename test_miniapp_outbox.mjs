@@ -77,3 +77,18 @@ test('writePendingSync returns true and round-trips when storage works', () => {
   assert.equal(back.length, 1)
   assert.equal(back[0].id, 'a')
 })
+
+test('pendingEchoed does not retire new send against old identical message', () => {
+  const { MiniApp } = loadMiniApp({ testFlag: true })
+  const rec = { id: 'p1', text: 'ok', status: 'sending', echoBaseline: 1 }
+  const oldOnly = [{ role: 'user', text: 'ok' }, { role: 'assistant', text: 'sure' }]
+  assert.equal(MiniApp.pendingEchoed(rec, oldOnly), false)
+  const landed = oldOnly.concat([{ role: 'user', text: 'ok' }])
+  assert.equal(MiniApp.pendingEchoed(rec, landed), true)
+})
+
+test('pendingEchoed legacy record without baseline keeps old behavior', () => {
+  const { MiniApp } = loadMiniApp({ testFlag: true })
+  assert.equal(MiniApp.pendingEchoed({ text: 'hi' }, [{ role: 'user', text: 'hi' }]), true)
+  assert.equal(MiniApp.pendingEchoed({ text: 'hi' }, [{ role: 'assistant', text: 'hi' }]), false)
+})

@@ -817,12 +817,37 @@ function pendingForThread(target) {
 // server messages no client id, so exact trimmed text is the only join.
 function pendingEchoed(rec, messages) {
   if (!rec || !Array.isArray(messages)) return false;
+  // Count-based, not presence-based: sending "ok" in a thread that
+  // already contains an old "ok" must not retire the new record
+  // against the old message (record deleted, then a failed send is
+  // lost with no retry). echoBaseline is how many identical user
+  // messages were already rendered when the send started; the server
+  // list must contain MORE than that for this send to have landed.
+  const baseline = (typeof rec.echoBaseline === "number" && rec.echoBaseline > 0)
+    ? rec.echoBaseline : 0;
+  let count = 0;
   for (let i = 0; i < messages.length; i++) {
     const m = messages[i];
     if (m && m.role === "user" && typeof m.text === "string" &&
-        m.text.trim() === String(rec.text).trim()) return true;
+        m.text.trim() === String(rec.text).trim()) count += 1;
   }
-  return false;
+  return count > baseline;
+}
+
+function countRenderedUserText(text) {
+  try {
+    const container = document.getElementById("messages");
+    if (!container) return 0;
+    const want = String(text).trim();
+    let n = 0;
+    const nodes = container.querySelectorAll("[data-msg-role=\"user\"]");
+    for (let i = 0; i < nodes.length; i++) {
+      const d = nodes[i].dataset || {};
+      if (d.pendingId) continue; // optimistic bubbles are not server echo
+      if (typeof d.msgText === "string" && d.msgText.trim() === want) n += 1;
+    }
+    return n;
+  } catch (e) { return 0; }
 }
 
 function findPendingBubble(id) {
@@ -4307,7 +4332,8 @@ async function handleSend(promptOverride, opts) {
       title: currentThreadTitle || null,
       text: prompt,
       ts: Date.now(),
-      status: "sending"
+      status: "sending",
+      echoBaseline: countRenderedUserText(prompt)
     };
     upsertPending(pendingRec);
     pendingId = pendingRec.id;
@@ -5973,6 +5999,7 @@ if ((typeof window !== "undefined" && window.__MINIAPP_TEST__) ||
   miniAppExports.__setSessionToken = function (t) { sessionToken = t; };
 }
 miniAppExports.trimPending = trimPending;
+miniAppExports.pendingEchoed = pendingEchoed;
 
 if (typeof window !== "undefined") {
   window.MiniApp = miniAppExports;
