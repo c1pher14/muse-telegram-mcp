@@ -3541,7 +3541,21 @@ async function loadChat(offset, prepend, opts) {
   // delta append could never remove a message/thread the server no
   // longer has). Pending bubbles are re-rendered below, as before.
   const replace = !!(opts && opts.replace === true);
-  if (replace && container) container.replaceChildren();
+  // Scroll anchoring: replaceChildren() resets scrollTop, and the
+  // near-bottom check after paint then reads the reset position, so
+  // a user reading at the bottom landed halfway up the chat. Capture
+  // intent BEFORE the wipe and restore after paint below.
+  let replaceWasNearBottom = false;
+  let replacePrevTop = 0;
+  let replacePrevHeight = 0;
+  if (replace && container) {
+    try {
+      replaceWasNearBottom = isNearBottom() || pinToBottom;
+      replacePrevTop = container.scrollTop;
+      replacePrevHeight = container.scrollHeight;
+    } catch (e) {}
+    container.replaceChildren();
+  }
   let renderList = messages;
   if (delta) {
     renderList = dedupeAgainstDom(container, messages);
@@ -3608,6 +3622,14 @@ async function loadChat(offset, prepend, opts) {
   // it (generation-guarded) once the opening delta refresh lands.
   if (!prepend) {
     if ((freshOpen || scrollToBottomPending) && pinToBottom) scrollToBottomSettled();
+    else if (replace && replaceWasNearBottom) scrollToBottom();
+    else if (replace && container) {
+      // Reading history: restore the same relative position.
+      try {
+        const deltaH = container.scrollHeight - replacePrevHeight;
+        container.scrollTop = Math.max(0, replacePrevTop + deltaH);
+      } catch (e) {}
+    }
     else if (isNearBottom()) scrollToBottom();
     freshOpen = false;
   }

@@ -103,3 +103,14 @@ test('dedupeAgainstDom keeps legitimate repeat-text copies', () => {
   const kept = MiniApp.dedupeAgainstDom(container, incoming)
   assert.equal(kept.length, 1)
 })
+
+test('replace render captures scroll intent before wiping container', () => {
+  const appPath = path.join(path.dirname(fileURLToPath(import.meta.url)),
+    'mcp', 'tg_miniapp', 'app.js')
+  const code = readFileSync(appPath, 'utf8')
+  const capture = code.indexOf('replaceWasNearBottom = isNearBottom()')
+  const wipe = code.indexOf('container.replaceChildren()', capture)
+  assert.ok(capture > 0 && wipe > capture,
+    'scroll intent must be captured before replaceChildren resets scrollTop')
+  assert.ok(code.includes('else if (replace && replaceWasNearBottom) scrollToBottom()'))
+})
