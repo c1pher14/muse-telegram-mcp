@@ -333,6 +333,8 @@ class MuseDriver {
     this.lastError = null
     this._queue = Promise.resolve()
     this._readQueue = Promise.resolve()
+    this._serialDepth = 0 // queued + running _serial ops (prefetch idle gate)
+    this._readDepth = 0
     this._pending = null // {before, t0} of the most recent send(), consumed by waitForReply()
     this._lastDeltaCount = 0 // assistant-message count at the last read; readDelta() returns what came after
     this._pageCrashed = false // set by the page 'crash' event; a crashed target is not closed, so isRunning must check it
@@ -341,10 +343,15 @@ class MuseDriver {
 
   /** Serialize browser actions (one window = one action at a time). */
   _serial(fn) {
+    this._serialDepth++
     const run = this._queue.then(fn, fn)
     this._queue = run.then(() => {}, () => {})
-    return run
+    return run.finally(() => { this._serialDepth-- })
   }
+
+  /** True only when no serial browser op is queued or running.
+   *  Prefetch must never contend with a user turn/read. */
+  isIdle() { return this._serialDepth === 0 }
 
   /** Read-only probes get their own queue. A long turn holds _serial for up
    *  to 240 s (and a re-poll gives a fresh 240 s window), so reads and
@@ -355,9 +362,10 @@ class MuseDriver {
    *  safe. This is the /muse/read + /muse/approval hang (health stays
    *  green because status() never touches _serial). */
   _readSerial(fn) {
+    this._readDepth++
     const run = this._readQueue.then(fn, fn)
     this._readQueue = run.then(() => {}, () => {})
-    return run
+    return run.finally(() => { this._readDepth-- })
   }
 
   isRunning() {
@@ -524,7 +532,7 @@ class MuseDriver {
     const url = running ? this.page.url() : null
     const shimAgeS = Math.round(process.uptime())
     if (!running) {
-      return { browserRunning: false, url: null, loggedIn: false, composerReady: false, authState: 'browser_down', sidebarReady: false, shimAgeS, profileDir: PROFILE_DIR, headless: HEADLESS }
+      return { browserRunning: false, url: null, loggedIn: false, composerReady: false, authState: 'browser_down', sidebarReady: false, shimAgeS, profileDir: PROFILE_DIR, headless: HEADLESS, queueDepth: this._serialDepth, readQueueDepth: this._readDepth, idle: this.isIdle() }
     }
     const auth = await this.checkAuth()
     const composerReady = await this.hasComposer(2500)
@@ -549,6 +557,9 @@ class MuseDriver {
       composerReady,
       authState,
       sidebarReady,
+      queueDepth: this._serialDepth,
+      readQueueDepth: this._readDepth,
+      idle: this.isIdle(),
       shimAgeS,
       profileDir: PROFILE_DIR,
       headless: HEADLESS,
@@ -2309,6 +2320,25 @@ class MuseDriver {
    */
   async readChat(max = 100, offset = 0, opts = {}) {
     return this._serial(() => this._readChat(max, offset, opts))
+  }
+
+  /** Combined open+read in ONE serial slot: a chat switch used to take
+   *  two queue slots (openChat, then readChat), so any op queued between
+   *  them could switch the thread and the read returned the wrong chat,
+   *  and switch latency paid queueing twice. The result echoes the
+   *  requested target + landed URL so callers can assert identity
+   *  before caching/serving (never serve/cache the wrong chat). */
+  async openAndReadChat(target, max = 100, offset = 0, opts = {}) {
+    return this._serial(async () => {
+      if (target !== undefined && target !== null && target !== '') {
+        await this._openChat(target)
+      }
+      const data = await this._readChat(max, offset, opts)
+      const out = (data && typeof data === 'object') ? data : { messages: [] }
+      out.openedTarget = target === undefined ? null : target
+      try { out.landedUrl = this.page ? this.page.url() : null } catch { out.landedUrl = null }
+      return out
+    })
   }
 
   async _readChat(max = 100, offset = 0, opts = {}) {

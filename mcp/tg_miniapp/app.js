@@ -13,6 +13,7 @@ let pendingNewThread = false;
 let freshOpen = false;
 let mediaPanelOpen = false;
 let reauthAttempted = false;
+let reauthPromise = null; // single-flight reauth (round 3)
 let firstThreadTitle = null;
 let firstThreadTarget = null;
 let firstPageChats = [];
@@ -52,7 +53,7 @@ const MAX_HISTORY_MESSAGES = 500;
 // index.html carries the same string statically AND in the ?v= query
 // strings; if the stamp on the phone disagrees with the deployed
 // version, the WebView is running stale code. Bump on every deploy.
-const MINIAPP_BUILD = "20261201-r7";
+const MINIAPP_BUILD = "20261221-r8";
 if (typeof window !== "undefined") { try { window.MINIAPP_BUILD = MINIAPP_BUILD; } catch (e) {} }
 
 // --- Round A (Nov 30): native-app platform layer -----------------------
@@ -1413,7 +1414,10 @@ function renderCachedMessages(target) {
   if (!container) return 0;
   container.replaceChildren();
   const frag = document.createDocumentFragment();
-  for (let i = 0; i < entry.messages.length; i++) {
+  // Switch paint renders only the newest ~60 bubbles; older history
+  // loads via Load older. Rendering 100+ bubbles was switch jank.
+  const _start = Math.max(0, entry.messages.length - 60);
+  for (let i = _start; i < entry.messages.length; i++) {
     frag.append(renderMessage(entry.messages[i]));
   }
   container.append(frag);
@@ -2713,6 +2717,16 @@ function botDisplayName() {
   return BOT_NAMES[bot] || bot || "Assistant";
 }
 
+function setTypingPhase(phase) {
+  // Honest phases only, from real server state. No phase = no claim.
+  const labels = { queued: " is queued", thinking: " is thinking",
+    tool: " is using tools", writing: " is writing",
+    approval: " needs approval" };
+  if (!typingBubbleEl || !labels[phase]) return;
+  const label = typingBubbleEl.querySelector(".role");
+  if (label) label.textContent = botDisplayName() + labels[phase];
+}
+
 function showTypingBubble() {
   // A thread switch / full reload replaces #messages, orphaning a bubble
   // this variable still points at. An orphan must not block a fresh one.
@@ -2732,7 +2746,7 @@ function showTypingBubble() {
   div.dataset.msgRole = "assistant";
   const label = document.createElement("div");
   label.className = "role";
-  label.textContent = botDisplayName() + " is typing";
+  label.textContent = botDisplayName() + " is thinking";
   const dots = document.createElement("div");
   dots.className = "typing-dots";
   try { dots.setAttribute("aria-label", botDisplayName() + " is typing"); } catch (e) {}
@@ -3190,11 +3204,18 @@ async function authenticate() {
 // !res.ok handling. Only one re-auth per 403: concurrent callers see
 // reauthAttempted and take the plain failure path instead of stacking
 // re-auths.
+function reauthOnce() {
+  // Single-flight: every concurrent 403 awaits the same mint.
+  if (!reauthPromise) {
+    reauthPromise = authenticate().finally(function () { reauthPromise = null; });
+  }
+  return reauthPromise;
+}
+
 async function fetchWithReauth(buildUrl, opts) {
   let res = await fetch(buildUrl(), opts);
-  if (res && res.status === 403 && !reauthAttempted) {
-    reauthAttempted = true;
-    await authenticate();
+  if (res && res.status === 403) {
+    await reauthOnce();
     res = await fetch(buildUrl(), opts);
   }
   return res;
@@ -3759,6 +3780,7 @@ async function fetchThreadIntoCache(target) {
     params.set("max", String(CHAT_PAGE_SIZE));
     params.set("offset", "0");
     params.set("target", String(target));
+    params.set("prefetch", "1"); // server refuses when driver busy
     const res = await fetch("/tg-chat?" + params.toString(), { cache: "no-store" });
     if (!res.ok) return false;
     const data = await res.json();
@@ -5112,10 +5134,14 @@ async function decideApproval(decision, card, resultEl, approvalText) {
   let res;
   let data = {};
   try {
+    if (card && !card.dataset.idemKey) {
+      card.dataset.idemKey = (window.crypto && crypto.randomUUID)
+        ? crypto.randomUUID() : ("idem-" + Date.now() + "-" + Math.random());
+    }
     res = await fetch("/tg-approvals-decide", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ token: sessionToken, decision: decision, approval_text: approvalText }),
+      body: JSON.stringify({ token: sessionToken, decision: decision, approval_text: approvalText, idempotency_key: card ? card.dataset.idemKey + ":" + decision : undefined }),
       cache: "no-store"
     });
     try { data = await res.json(); } catch (e) { data = {}; }
@@ -5553,9 +5579,21 @@ function bindEvents() {
     }
   });
 
+  function reportVisibility() {
+    if (!sessionToken) return;
+    try {
+      fetch("/tg-visibility", { method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: sessionToken, visible: !document.hidden }),
+        cache: "no-store", keepalive: true }).catch(function () {});
+    } catch (e) {}
+  }
   document.addEventListener("visibilitychange", function () {
+    reportVisibility();
     if (!document.hidden) refreshCurrentThread().catch(function () {});
   });
+  setInterval(function () { if (!document.hidden) reportVisibility(); }, 10000);
+  reportVisibility();
   window.addEventListener("pageshow", function (e) {
     if (e && e.persisted) refreshCurrentThread().catch(function () {});
   });

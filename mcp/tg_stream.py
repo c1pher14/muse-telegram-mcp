@@ -450,6 +450,26 @@ def _resolve_session_token(token):
 # stream registry
 # --------------------------------------------------------------------------
 
+_VISIBILITY = {}
+_VISIBILITY_LOCK = threading.Lock()
+
+
+def set_visibility(bot, user_id, visible):
+    with _VISIBILITY_LOCK:
+        _VISIBILITY[(bot, user_id)] = (bool(visible), time.time())
+
+
+def _is_visibly_watching(bot, user_id, max_age_s=20.0):
+    with _VISIBILITY_LOCK:
+        rec = _VISIBILITY.get((bot, user_id))
+    return bool(rec and rec[0] and (time.time() - rec[1]) <= max_age_s)
+
+
+def _set_phase(stream, phase):
+    with stream["lock"]:
+        stream["phase"] = phase
+
+
 def _notify_reply_ready(stream):
     """Bot DM ping when a Mini App reply lands.
 
@@ -468,18 +488,33 @@ def _notify_reply_ready(stream):
         bot = stream.get("bot")
         user_id = stream.get("user_id") or ALLOWED_USER_ID
         failed = bool(stream.get("error"))
+    # Visibility-aware: if the Mini App is open and heartbeating, the
+    # reply is already on screen — a Telegram ping would be noise.
+    if _is_visibly_watching(bot, user_id):
+        with stream["lock"]:
+            stream["notify_inflight"] = False
+            stream["notified"] = True
+            stream["notify_suppressed_visible"] = True
+        return False
     try:
         token = _read_bot_token(bot)
         if not token or not user_id:
             with stream["lock"]:
                 stream["notify_inflight"] = False
             return False
-        payload = json.dumps({
+        _msg = {
             "chat_id": user_id,
             "text": ("Reply failed in the Mini App." if failed
                      else "Reply ready in the Mini App."),
             "disable_notification": False,
-        }).encode("utf-8")
+        }
+        _base = os.environ.get("MINIAPP_BASE_URL", "").strip()
+        if _base:
+            _sep = "&" if "?" in _base else "?"
+            _msg["reply_markup"] = {"inline_keyboard": [[
+                {"text": "Open chat",
+                 "web_app": {"url": "%s%sbot=%s" % (_base, _sep, bot)}}]]}
+        payload = json.dumps(_msg).encode("utf-8")
         req = urllib.request.Request(
             "https://api.telegram.org/bot%s/sendMessage" % token,
             data=payload,
@@ -513,6 +548,7 @@ def _finish_stream(stream, error=None):
         if not stream["done"]:
             first_finish = True
         stream["done"] = True
+        stream["phase"] = "error" if stream.get("error") else "done"
         if stream["finished_at"] is None:
             stream["finished_at"] = time.time()
     if first_finish:
@@ -534,6 +570,7 @@ def _append_delta(stream, text):
             if (len(stream["buffer"]) < MAX_BUFFER_ENTRIES
                     and stream["chars"] + len(text) <= MAX_BUFFER_CHARS):
                 stream["seq"] += 1
+                stream["phase"] = "writing"
                 stream["buffer"].append({"seq": stream["seq"], "content": text})
                 stream["chars"] += len(text)
                 return True
@@ -661,6 +698,7 @@ def _register_stream(stream_id, bot, user_id, chat=None):
             "finished_at": None,
             "lock": threading.Lock(),
             "chat": chat if isinstance(chat, str) or (isinstance(chat, int) and not isinstance(chat, bool)) else None,
+            "phase": "queued",
             "new_thread_url": None,
             "new_thread_id": None,
         }
@@ -699,6 +737,7 @@ def _producer_thread(stream, prompt, chat, new_thread):
         headers=headers,
         method="POST",
     )
+    _set_phase(stream, "thinking")
     LOGGER.info("stream start bot=%s port=%d", bot, port)
     try:
         with urllib.request.urlopen(request, timeout=SHIM_TIMEOUT_SECONDS) as response:

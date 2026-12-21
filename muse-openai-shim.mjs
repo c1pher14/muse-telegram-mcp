@@ -519,14 +519,24 @@ export function startShim({ port = PORT, host = HOST } = {}) {
       if (req.method === 'GET' && url === '/v1/muse/chat') {
         const params = new URL(req.url, 'http://localhost').searchParams
         const target = params.get('target')
-        if (target) await driver.openChat(/^\d+$/.test(target) ? Number(target) : target)
         const rawOffset = Number(params.get('offset'))
         const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.floor(rawOffset) : 0
         // perf-r7: first_page=1 asks the driver for the cheap first-page
         // read (paint from the DOM window, capped scroll sweep). Older
         // pages (offset > 0) always get the full sweep.
         const firstPage = params.get('first_page') === '1' || params.get('first_page') === 'true'
-        const data = await driver.readChat(Number(params.get('max')) || 100, offset, { firstPage })
+        // Round 3: combined open+read, one serial slot (see driver).
+        // Prefetch requests are refused while the driver is busy so a
+        // background warm can never queue ahead of / contend with a
+        // user turn or foreground read.
+        if (params.get('prefetch') === '1' && typeof driver.isIdle === 'function' && !driver.isIdle()) {
+          res.writeHead(409, { 'Content-Type': 'application/json', ...CORS_HEADERS })
+          return res.end(JSON.stringify({ status: 'error', code: 'driver_busy' }))
+        }
+        const parsedTarget = target ? (/^\d+$/.test(target) ? Number(target) : target) : undefined
+        const data = typeof driver.openAndReadChat === 'function'
+          ? await driver.openAndReadChat(parsedTarget, Number(params.get('max')) || 100, offset, { firstPage })
+          : await driver.readChat(Number(params.get('max')) || 100, offset, { firstPage })
         res.writeHead(200, { 'Content-Type': 'application/json', ...CORS_HEADERS })
         return res.end(JSON.stringify(data))
       }

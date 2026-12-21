@@ -15,7 +15,9 @@ Entry point: handle_tg_miniapp(scope, receive, send) -> bool
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import gzip
+import threading
 import hashlib
 import json
 import os
@@ -41,6 +43,11 @@ from tg_secure_form import (
 )
 import shim_decide
 from tg_stream import SHIM_PORTS, _find_active_stream, _get_stream, _resolve_session_token
+try:
+    from tg_stream import set_visibility
+except ImportError:  # older tg_stream without visibility registry
+    def set_visibility(bot, user_id, visible):
+        pass
 
 # Static bundle lives next to this module by default; override with
 # TG_MINIAPP_DIR. Downloads default to ./downloads; override with
@@ -51,6 +58,7 @@ APP_DIR = os.environ.get(
 DOWNLOADS_DIR = os.environ.get("TG_DOWNLOADS_DIR", "./downloads")
 
 PROXY_TIMEOUT = 60.0
+_REQ_HEADERS = contextvars.ContextVar("tg_miniapp_headers", default=())
 
 _STATIC_ROUTES = ("/tg-app", "/tg-app/app.js", "/tg-app/app.css", "/tg-app/bots.json")
 _JSON_ROUTES = (
@@ -64,6 +72,7 @@ _JSON_ROUTES = (
     "/tg-approvals-decide",
     "/tg-secure-requests",
     "/tg-secure-submit-app",
+    "/tg-visibility",
 )
 
 _CONTENT_TYPES = {
@@ -342,14 +351,35 @@ def _header_value(headers, wanted):
     return None
 
 
+def _gzip_if_accepted(body):
+    """(body, extra_headers): gzip JSON >1KB when the client accepts it.
+
+    Vary is always sent so a shared cache can never hand gzipped bytes
+    to a non-gzip client. gzip;q=0 means identity.
+    """
+    accept = (_header_value(_REQ_HEADERS.get(), "accept-encoding") or "").lower()
+    wants = False
+    for part in accept.split(","):
+        part = part.strip()
+        if part == "gzip" or part.startswith("gzip;"):
+            wants = "q=0" not in part.replace(" ", "")
+    if wants and len(body) > 1024:
+        try:
+            return gzip.compress(body, compresslevel=6), [
+                (b"content-encoding", b"gzip"), (b"vary", b"Accept-Encoding")]
+        except Exception:
+            pass
+    return body, [(b"vary", b"Accept-Encoding")]
+
+
 async def _send_json(send, status, payload, head_only=False):
-    body = json.dumps(payload).encode("utf-8")
+    body, extra = _gzip_if_accepted(json.dumps(payload).encode("utf-8"))
     headers = [
         (b"content-type", b"application/json; charset=utf-8"),
         (b"cache-control", b"no-store"),
         (b"pragma", b"no-cache"),
         (b"content-length", str(len(body)).encode("latin-1")),
-    ]
+    ] + extra
     await send({"type": "http.response.start", "status": int(status), "headers": headers})
     await send({
         "type": "http.response.body",
@@ -359,12 +389,13 @@ async def _send_json(send, status, payload, head_only=False):
 
 
 async def _send_json_raw(send, status, body, head_only=False):
+    body, extra = _gzip_if_accepted(body)
     headers = [
         (b"content-type", b"application/json; charset=utf-8"),
         (b"cache-control", b"no-store"),
         (b"pragma", b"no-cache"),
         (b"content-length", str(len(body)).encode("latin-1")),
-    ]
+    ] + extra
     await send({"type": "http.response.start", "status": int(status), "headers": headers})
     await send({
         "type": "http.response.body",
@@ -711,6 +742,157 @@ async def _serve_chats(send, bot, params, head_only):
         _CHATS_CACHE[bot]["threadUrl"]), head_only=head_only)
 
 
+# --------------------------------------------------------------------------
+# Round 3: /tg-chat stale-while-revalidate cache.
+#
+# A chat switch used to pay a full driver open+read every time the
+# client cache missed. Now the last-known page for (bot, target, max,
+# offset, first_page) is served instantly: fresh (<15 s) as-is, stale
+# with "stale": true + single-flight background refresh, max-stale cap
+# 10 min (older blocks for fresh). Epoch-guarded commits: invalidation
+# bumps the bot epoch FIRST, so a refresh that started before a stream
+# finished / approval decided can never commit pre-change data.
+# Only 200 schema-valid payloads (messages list) are cached; errors,
+# auth pages and wrong-chat results (openedTarget mismatch) never are.
+# Session auth is resolved before any cache lookup (entry point), so a
+# cache hit never bypasses authentication.
+# --------------------------------------------------------------------------
+
+_CHAT_CACHE = {}
+_CHAT_CACHE_FRESH_SECONDS = 15.0
+_CHAT_CACHE_MAX_STALE_SECONDS = 600.0
+_CHAT_CACHE_REFRESHING = set()
+_CHAT_CACHE_EPOCH = {}
+_CHAT_CACHE_MAX_ENTRIES = 200
+
+
+def _chat_cache_key(bot, params):
+    def _int(name, default):
+        try:
+            return int(params.get(name))
+        except (TypeError, ValueError):
+            return default
+    max_v = _int("max", 100)
+    max_v = max(1, min(max_v, 500))
+    offset_v = max(0, _int("offset", 0))
+    first_page = params.get("first_page") in ("1", "true")
+    return (bot, str(params.get("target") or ""), max_v, offset_v, first_page)
+
+
+def _invalidate_chat_cache(bot):
+    """Bump epoch first, then drop entries: in-flight refreshes that
+    captured the old epoch discard their result instead of committing
+    data from before the change."""
+    _CHAT_CACHE_EPOCH[bot] = _CHAT_CACHE_EPOCH.get(bot, 0) + 1
+    for key in [k for k in _CHAT_CACHE if k[0] == bot]:
+        _CHAT_CACHE.pop(key, None)
+
+
+def _chat_payload_valid(parsed, key):
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("messages"), list):
+        return False
+    opened = parsed.get("openedTarget")
+    if opened is not None and str(opened) != key[1]:
+        return False  # wrong chat: never cache, never serve as this key
+    return True
+
+
+async def _fetch_chat_live(bot, params):
+    url = _proxy_url(bot, "/v1/muse/chat", params)
+    if url is None:
+        return (403, None)
+    try:
+        status, body = await asyncio.to_thread(_fetch, url)
+    except Exception:
+        return (502, None)
+    try:
+        parsed = json.loads(body.decode("utf-8"))
+    except Exception:
+        return (502, None)
+    return (status, parsed)
+
+
+def _chat_cache_commit(key, parsed, epoch):
+    if _CHAT_CACHE_EPOCH.get(key[0], 0) != epoch:
+        return False
+    if not _chat_payload_valid(parsed, key):
+        return False
+    existing = _CHAT_CACHE.get(key)
+    now = time.time()
+    if existing is not None and existing["fetched_at"] > now:
+        return False
+    _CHAT_CACHE[key] = {"payload": parsed, "fetched_at": now}
+    while len(_CHAT_CACHE) > _CHAT_CACHE_MAX_ENTRIES:
+        oldest = min(_CHAT_CACHE, key=lambda k: _CHAT_CACHE[k]["fetched_at"])
+        _CHAT_CACHE.pop(oldest, None)
+    return True
+
+
+async def _refresh_chat_cache(bot, params, key, epoch):
+    if key in _CHAT_CACHE_REFRESHING:
+        return
+    _CHAT_CACHE_REFRESHING.add(key)
+    try:
+        status, parsed = await _fetch_chat_live(bot, params)
+        if status == 200 and parsed is not None:
+            _chat_cache_commit(key, parsed, epoch)
+    finally:
+        _CHAT_CACHE_REFRESHING.discard(key)
+
+
+async def _driver_idle(bot):
+    """True only when the shim reports queueDepth 0. Unknown = busy
+    (prefetch must never contend with a user turn)."""
+    url = _proxy_url(bot, "/health", {})
+    if url is None:
+        return False
+    try:
+        status, body = await asyncio.to_thread(_fetch, url)
+        if status != 200:
+            return False
+        data = json.loads(body.decode("utf-8"))
+        return data.get("queueDepth") == 0 and data.get("idle") is True
+    except Exception:
+        return False
+
+
+async def _serve_chat(send, bot, params, head_only):
+    """GET /tg-chat with SWR cache; prefetch=1 refused while busy."""
+    key = _chat_cache_key(bot, params)
+    epoch = _CHAT_CACHE_EPOCH.get(bot, 0)
+    now = time.time()
+    entry = _CHAT_CACHE.get(key)
+    if params.get("prefetch") == "1":
+        if entry is not None and now - entry["fetched_at"] < _CHAT_CACHE_FRESH_SECONDS:
+            await _send_json(send, 200, dict(entry["payload"], stale=False), head_only=head_only)
+            return
+        if not await _driver_idle(bot):
+            await _send_json(send, 409, {"status": "error", "code": "driver_busy"}, head_only=head_only)
+            return
+    if entry is not None:
+        age = now - entry["fetched_at"]
+        if age < _CHAT_CACHE_FRESH_SECONDS:
+            await _send_json(send, 200, dict(entry["payload"], stale=False), head_only=head_only)
+            return
+        if age < _CHAT_CACHE_MAX_STALE_SECONDS and params.get("prefetch") != "1":
+            await _send_json(send, 200, dict(
+                entry["payload"], stale=True,
+                cached_at=_chats_cache_iso(entry["fetched_at"])), head_only=head_only)
+            asyncio.create_task(_refresh_chat_cache(bot, dict(params), key, epoch))
+            return
+    status, parsed = await _fetch_chat_live(bot, params)
+    if status != 200 or parsed is None or not _chat_payload_valid(parsed, key):
+        if parsed is not None and status == 200:
+            await _send_json(send, 502, _error("bad shim response"), head_only=head_only)
+        elif parsed is not None:
+            await _send_json(send, status, parsed, head_only=head_only)
+        else:
+            await _send_json(send, 502, _error("shim unreachable"), head_only=head_only)
+        return
+    _chat_cache_commit(key, parsed, epoch)
+    await _send_json(send, 200, dict(parsed, stale=False), head_only=head_only)
+
+
 async def _serve_approvals(send, bot, head_only):
     """GET /tg-approvals — the Mini App Approvals view.
 
@@ -791,6 +973,8 @@ async def _serve_stream_status(send, qs, bot, user_id, head_only):
         _log("stream status rejected for bot %s: wrong user" % (bot,))
         await _send_json(send, 403, _error("stream belongs to another user"), head_only=head_only)
         return
+    if record.get("done"):
+        _invalidate_chat_cache(bot)
     try:
         seq = int(record.get("seq") or 0)
     except Exception:
@@ -800,6 +984,7 @@ async def _serve_stream_status(send, qs, bot, user_id, head_only):
         "done": bool(record.get("done")),
         "error": record.get("error"),
         "seq": seq,
+        "phase": record.get("phase") or ("done" if record.get("done") else "thinking"),
     }
     # Round B (New chat): status payload must carry new_thread_url/id too,
     # so a turn finishing via the status poll (dropped SSE, re-attach after
@@ -815,6 +1000,7 @@ async def _serve_stream_status(send, qs, bot, user_id, head_only):
         # know about yet — drop the cache so the next /tg-chats goes live
         # instead of serving a list without it.
         _CHATS_CACHE.pop(bot, None)
+        _invalidate_chat_cache(bot)
     await _send_json(send, 200, payload, head_only=head_only)
 
 
@@ -832,6 +1018,41 @@ async def _serve_stream_active(send, qs, bot, user_id, head_only):
         await _send_json(send, 403, _error("stream belongs to another bot"), head_only=head_only)
         return
     await _send_json(send, 200, {"status": "ok", "active": True, "stream_id": stream_id, "chat": record.get("chat")}, head_only=head_only)
+
+
+_APPROVE_CLAIMS = {}
+_APPROVE_CLAIMS_LOCK = threading.Lock()
+_APPROVE_CLAIM_TTL_S = 600
+
+
+def _approve_claim(bot, user_id, decision, sig, idem_key):
+    """Atomic approve claim. Returns (state, stored) where state is
+    'claimed' (caller decides), 'replay' (stored result), or
+    'inflight' (another key is deciding this approval)."""
+    now = time.time()
+    with _APPROVE_CLAIMS_LOCK:
+        for k in [k for k, v in _APPROVE_CLAIMS.items()
+                  if now - v.get("at", 0) > _APPROVE_CLAIM_TTL_S]:
+            _APPROVE_CLAIMS.pop(k, None)
+        by_key = _APPROVE_CLAIMS.get(("key", bot, user_id, idem_key))
+        if by_key and by_key.get("state") == "done":
+            return "replay", by_key.get("result")
+        by_sig = _APPROVE_CLAIMS.get(("sig", bot, sig))
+        if by_sig:
+            if by_sig.get("state") == "done":
+                return "replay", by_sig.get("result")
+            return "inflight", None
+        rec = {"state": "inflight", "at": now, "decision": decision}
+        _APPROVE_CLAIMS[("key", bot, user_id, idem_key)] = rec
+        _APPROVE_CLAIMS[("sig", bot, sig)] = rec
+        return "claimed", rec
+
+
+def _approve_claim_finish(rec, status_code, payload):
+    with _APPROVE_CLAIMS_LOCK:
+        rec["state"] = "done"
+        rec["at"] = time.time()
+        rec["result"] = (status_code, payload)
 
 
 async def _handle_approve_decide(receive, send):
@@ -918,6 +1139,21 @@ async def _handle_approve_decide(receive, send):
         })
         return
 
+    _sig = shim_decide.approval_signature(pending_text or seen or "")
+    _idem = body.get("idempotency_key")
+    if not isinstance(_idem, str) or not _idem or len(_idem) > 128:
+        _idem = hashlib.sha256(
+            ("%s|%s|%s|%s" % (bot, user_id, decision, _sig)).encode()
+        ).hexdigest()
+    _claim_state, _claim = _approve_claim(bot, user_id, decision, _sig, _idem)
+    if _claim_state == "replay" and _claim:
+        await _send_json(send, _claim[0], _claim[1])
+        return
+    if _claim_state == "inflight":
+        await _send_json(send, 409, {
+            "status": "in_progress",
+            "message": "That approval is already being decided."})
+        return
     card_text = pending_text or seen or ""
     # Probed details (title + full request) when _read_approval already
     # fetched them: the button list alone may hide the permission rows,
@@ -971,15 +1207,17 @@ async def _handle_approve_decide(receive, send):
         _record("ok", {"fallback_once": bool(info.get("fallback_once")),
                        "note": info.get("note", ""),
                        "task": info.get("task")})
+        _approve_claim_finish(_claim, 200, payload)
+        _invalidate_chat_cache(bot)
         await _send_json(send, 200, payload)
         return
 
     if kind == "expired":
         _record("expired")
-        await _send_json(send, 200, {
-            "status": "expired",
-            "message": shim_decide.expired_message(bot),
-        })
+        _p = {"status": "expired",
+              "message": shim_decide.expired_message(bot)}
+        _approve_claim_finish(_claim, 200, _p)
+        await _send_json(send, 200, _p)
         return
 
     if kind == "nobutton":
@@ -1091,6 +1329,185 @@ async def _handle_secure_submit_app(receive, send):
     await _send_json(send, status, payload)
 
 
+async def _read_raw_body(receive, send, limit):
+    chunks, total = [], 0
+    while True:
+        message = await receive()
+        if message.get("type") != "http.request":
+            break
+        chunk = message.get("body") or b""
+        total += len(chunk)
+        if total > limit:
+            await _send_json(send, 413, _error("body too large"))
+            return None
+        if chunk:
+            chunks.append(chunk)
+        if not message.get("more_body", False):
+            break
+    return b"".join(chunks)
+
+
+def _parse_multipart(raw, content_type):
+    """Minimal multipart parser: returns {name: (filename, bytes)}."""
+    m = __import__("re").search(r"boundary=([^;]+)", content_type or "")
+    if not m:
+        return {}
+    boundary = m.group(1).strip().strip('"').encode()
+    parts = {}
+    for seg in raw.split(b"--" + boundary):
+        if b"\r\n\r\n" not in seg:
+            continue
+        head, data = seg.split(b"\r\n\r\n", 1)
+        if data.endswith(b"\r\n"):
+            data = data[:-2]
+        nm = __import__("re").search(rb'name="([^"]+)"', head)
+        if not nm:
+            continue
+        fn = __import__("re").search(rb'filename="([^"]*)"', head)
+        parts[nm.group(1).decode()] = (
+            fn.group(1).decode() if fn else None, data)
+    return parts
+
+
+def _auth_from_fields(fields):
+    token = (fields.get("token") or (None, b""))[1].decode("utf-8", "replace")
+    try:
+        return _resolve_session_token(token)
+    except Exception:
+        return None, None
+
+
+async def _handle_visibility(receive, send):
+    body = await _read_json_body(receive, send)
+    if body is None:
+        return
+    try:
+        bot, user_id = _resolve_session_token(body.get("token"))
+    except Exception:
+        bot, user_id = None, None
+    if not bot:
+        await _send_json(send, 403, _error("invalid session"))
+        return
+    set_visibility(bot, user_id, bool(body.get("visible")))
+    await _send_json(send, 200, {"status": "ok"})
+
+
+async def _handle_voice_transcribe(receive, send, scope):
+    raw = await _read_raw_body(receive, send, 26 * 1024 * 1024)
+    if raw is None:
+        return
+    ctype = dict((k.decode("latin-1").lower(), v.decode("latin-1"))
+                 for k, v in scope.get("headers") or ()).get("content-type", "")
+    fields = _parse_multipart(raw, ctype)
+    bot, _uid = _auth_from_fields(fields)
+    if not bot:
+        await _send_json(send, 403, _error("invalid session"))
+        return
+    audio = fields.get("audio")
+    if not audio or not audio[1]:
+        await _send_json(send, 400, _error("missing audio"))
+        return
+    def _transcribe(data):
+        import tempfile
+        from faster_whisper import WhisperModel
+        model = WhisperModel(os.environ.get("WHISPER_MODEL", "tiny"),
+                             device="cpu", compute_type="int8")
+        fd, path = tempfile.mkstemp(suffix=".webm")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            segments, _info = model.transcribe(path)
+            return "".join(seg.text for seg in segments).strip()
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+    try:
+        text = await asyncio.to_thread(_transcribe, audio[1])
+    except Exception:
+        _log("voice transcribe failed bot=%s" % bot)
+        await _send_json(send, 503, _error("transcription unavailable"))
+        return
+    await _send_json(send, 200, {"status": "ok", "transcript": text})
+
+
+async def _handle_speak(receive, send):
+    body = await _read_json_body(receive, send)
+    if body is None:
+        return
+    try:
+        bot, _uid = _resolve_session_token(body.get("token"))
+    except Exception:
+        bot = None
+    if not bot or bot not in SHIM_PORTS:
+        await _send_json(send, 403, _error("invalid session"))
+        return
+    text = body.get("text")
+    if not isinstance(text, str) or not text.strip() or len(text) > 4000:
+        await _send_json(send, 400, _error("missing text"))
+        return
+    def _speak():
+        req = urllib.request.Request(
+            "http://127.0.0.1:%d/v1/muse/speech" % SHIM_PORTS[bot],
+            data=json.dumps({"text": text}).encode(),
+            headers={"content-type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=240) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        path = data.get("file")
+        if not path or not os.path.exists(path):
+            raise RuntimeError("no speech file")
+        with open(path, "rb") as f:
+            return f.read(), data.get("mime") or "audio/mpeg"
+    try:
+        audio, mime = await asyncio.to_thread(_speak)
+    except Exception:
+        _log("speak failed bot=%s" % bot)
+        await _send_json(send, 503, _error("speech unavailable"))
+        return
+    await _send_bytes(send, 200, audio, mime)
+
+
+async def _handle_upload(receive, send, scope):
+    raw = await _read_raw_body(receive, send, 26 * 1024 * 1024)
+    if raw is None:
+        return
+    ctype = dict((k.decode("latin-1").lower(), v.decode("latin-1"))
+                 for k, v in scope.get("headers") or ()).get("content-type", "")
+    fields = _parse_multipart(raw, ctype)
+    bot, _uid = _auth_from_fields(fields)
+    if not bot or bot not in SHIM_PORTS:
+        await _send_json(send, 403, _error("invalid session"))
+        return
+    filepart = fields.get("file")
+    if not filepart or not filepart[1]:
+        await _send_json(send, 400, _error("missing file"))
+        return
+    # Rebuild a clean single-part multipart for the shim attach endpoint
+    # (never forward the session token to the shim).
+    boundary = "tgminiapp" + secrets.token_hex(8)
+    name = os.path.basename(filepart[0] or "file").replace('"', "")
+    body = (("--%s\r\nContent-Disposition: form-data; name=\"file\"; "
+             "filename=\"%s\"\r\nContent-Type: application/octet-stream"
+             "\r\n\r\n") % (boundary, name)).encode() + filepart[1] + \
+        ("\r\n--%s--\r\n" % boundary).encode()
+    def _attach():
+        req = urllib.request.Request(
+            "http://127.0.0.1:%d/v1/muse/upload" % SHIM_PORTS[bot],
+            data=body, method="POST",
+            headers={"content-type": "multipart/form-data; boundary=" + boundary})
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            return resp.status, resp.read()
+    try:
+        status, data = await asyncio.to_thread(_attach)
+    except urllib.error.HTTPError as exc:
+        status, data = exc.code, exc.read()
+    except Exception:
+        await _send_json(send, 503, _error("upload unavailable"))
+        return
+    await _send_json_raw(send, status, data)
+
+
 # --------------------------------------------------------------------------
 # entry point
 # --------------------------------------------------------------------------
@@ -1107,10 +1524,11 @@ async def handle_tg_miniapp(scope, receive, send):
     if not owned:
         return False
 
+    _REQ_HEADERS.set(scope.get("headers") or ())
     try:
         method = (scope.get("method") or "GET").upper()
         if method == "POST":
-            if path not in ("/tg-approvals-decide", "/tg-secure-submit-app"):
+            if path not in ("/tg-approvals-decide", "/tg-secure-submit-app", "/tg-visibility", "/tg-voice-transcribe", "/tg-speak", "/tg-upload"):
                 await _send_json(send, 405, _error("method not allowed"), head_only=False)
                 return True
             head_only = False
@@ -1140,6 +1558,22 @@ async def handle_tg_miniapp(scope, receive, send):
             await _handle_secure_submit_app(receive, send)
             return True
 
+        if path == "/tg-visibility":
+            await _handle_visibility(receive, send)
+            return True
+
+        if path == "/tg-voice-transcribe":
+            await _handle_voice_transcribe(receive, send, scope)
+            return True
+
+        if path == "/tg-speak":
+            await _handle_speak(receive, send)
+            return True
+
+        if path == "/tg-upload":
+            await _handle_upload(receive, send, scope)
+            return True
+
         token = _first(qs, "token")
         bot = _session_bot(token)
         if not bot:
@@ -1157,7 +1591,7 @@ async def handle_tg_miniapp(scope, receive, send):
 
         if path == "/tg-chat":
             params = {}
-            for key in ("target", "max", "offset"):
+            for key in ("target", "max", "offset", "prefetch"):
                 value = _first(qs, key)
                 if value is not None and value != "":
                     params[key] = value
@@ -1171,7 +1605,7 @@ async def handle_tg_miniapp(scope, receive, send):
                 params["first_page"] = first_page
             elif offset_value is None or offset_value == "0":
                 params["first_page"] = "1"
-            await _proxy(send, bot, "/v1/muse/chat", params, head_only)
+            await _serve_chat(send, bot, params, head_only)
             return True
 
         if path == "/tg-media":
