@@ -458,6 +458,23 @@ export function parseMultipart(buffer, contentType) {
   return null
 }
 
+/** Warm-standby pre-warm: launch the browser + render the sidebar at
+ * shim start so the first turn never pays cold-start (measured 6.4s
+ * chats read + 23.4s ack->reply on a cold canary, 2026-12-21).
+ * Fire-and-forget: a pre-warm failure must never block listening;
+ * the first real turn retries through the normal path. */
+export async function prewarmDriver(drv = driver, logFn = log) {
+  const t0 = Date.now()
+  try {
+    await drv.listChats()
+    logFn(`pre-warm complete in ${Date.now() - t0}ms (browser warm)`)
+    return true
+  } catch (err) {
+    logFn(`pre-warm failed after ${Date.now() - t0}ms: ${err && err.message}`)
+    return false
+  }
+}
+
 export function startShim({ port = PORT, host = HOST } = {}) {
   const server = http.createServer(async (req, res) => {
     const url = (req.url || '').split('?')[0]
@@ -846,6 +863,10 @@ export function startShim({ port = PORT, host = HOST } = {}) {
   })
   server.listen(port, host, () => {
     log(`OpenAI shim listening on http://${host}:${port}/v1  (models: ${MODEL_IDS.join(', ')})`)
+    if (['1', 'true', 'yes', 'on'].includes(
+      String(process.env.MUSE_PREWARM || '').trim().toLowerCase())) {
+      prewarmDriver()
+    }
   })
   return server
 }
