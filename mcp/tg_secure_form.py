@@ -48,6 +48,7 @@ import hmac
 import html as html_lib
 import json
 import os
+import threading
 import secrets
 import time
 import urllib.parse
@@ -633,7 +634,26 @@ def _invalidate_token(setup, legacy):
         pass
 
 
+_SUBMIT_LOCKS = {}
+_SUBMIT_LOCKS_GUARD = threading.Lock()
+
+
+def _submit_lock(bot):
+    with _SUBMIT_LOCKS_GUARD:
+        return _SUBMIT_LOCKS.setdefault(bot, threading.Lock())
+
+
 def submit_credential(setup, bot, purpose, legacy, site, username, password, user_id):
+    # Round 3: serialize per bot + atomic O_EXCL claim file. The old
+    # check-then-write raced: two concurrent submits both passed the
+    # 409 guard and the second overwrote password.txt before the fill
+    # worker stored the first.
+    with _submit_lock(bot):
+        return _submit_credential_locked(
+            setup, bot, purpose, legacy, site, username, password, user_id)
+
+
+def _submit_credential_locked(setup, bot, purpose, legacy, site, username, password, user_id):
     """Save one credential submission. Returns (http_status, payload_dict).
     Never raises. The password is never logged.
     payload is {"status": "ok"} on success, else {"status": "error", "error": ..., "message": ...}."""
@@ -647,9 +667,29 @@ def submit_credential(setup, bot, purpose, legacy, site, username, password, use
         # Applies to legacy submits too: they write the same file.
         if _filled_requests_for_bot(bot):
             return (409, {"status": "error", "error": "previous credential not yet stored", "message": "A previous credential for this bot has not been stored yet. Ask the bot to store it first, then request a new link."})
+        claim_path = os.path.join(_bot_dir(bot), ".submit-claim")
         try:
             os.makedirs(_bot_dir(bot), exist_ok=True)
             os.chmod(_bot_dir(bot), 0o700)
+            try:
+                fd = os.open(claim_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                os.close(fd)
+            except FileExistsError:
+                # Stale claim from a crashed submit (>10 min) may be taken.
+                try:
+                    stale = time.time() - os.path.getmtime(claim_path) > 600
+                except OSError:
+                    stale = False
+                # Claim from a completed submit whose credential was
+                # already consumed (no filled request, slot empty) is
+                # not a blocker.
+                if not _filled_requests_for_bot(bot) and not os.path.exists(_password_file(bot)):
+                    stale = True
+                if not stale:
+                    return (409, {"status": "error", "error": "previous credential not yet stored", "message": "A previous credential for this bot has not been stored yet. Ask the bot to store it first, then request a new link."})
+                os.remove(claim_path)
+                fd = os.open(claim_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                os.close(fd)
             with open(_password_file(bot), "w") as f:
                 f.write(password + "\n")
             os.chmod(_password_file(bot), 0o600)
