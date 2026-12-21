@@ -277,6 +277,13 @@ def _native_attempt(chat_id, prompt, voice_once, new_thread, chat,
            "intake": None, "published": False, "timings": None}
     if voice_once or new_thread or chat is not None:
         return out
+    # Chat isolation (2026-12-21): the native A2A path runs in the bot's
+    # main session — there is no per-Telegram-chat thread on that path
+    # today, so a native turn would land in main chat mixed with
+    # everything else. Isolation is the default; native only runs when
+    # an operator explicitly asserts a proven isolated native route.
+    if os.environ.get("NATIVE_ISOLATED", "").strip().lower() not in ("1", "true", "yes", "on"):
+        return out
     intake, mod, target = _native_intake()
     if intake is None:
         return out
@@ -1032,18 +1039,18 @@ def _relay_pending_turn_matches(state, chat_id, turn_token):
     return True
 
 
-def muse_turn_bubbles(prompt, new_thread=False, chat=None, files=None, state=None, chat_id=None, budget_s=_LONG_TURN_BUDGET_S, turn_token=None):
+def muse_turn_bubbles(prompt, new_thread=False, chat=None, files=None, state=None, chat_id=None, budget_s=_LONG_TURN_BUDGET_S, turn_token=None, route_key=None):
     """Send a prompt and wait for the full reply (serialized: one turn at a time on the shared browser)."""
     with _MUSE_TURN_LOCK:
         # The live path previously never touched the flag; keep /status accurate while this turn runs.
         _TURN_STATUS.update({"in_turn": True, "started_at": int(time.time())})
         try:
-            return _muse_turn_bubbles_unlocked(prompt, new_thread=new_thread, chat=chat, files=files, state=state, chat_id=chat_id, budget_s=budget_s, turn_token=turn_token)
+            return _muse_turn_bubbles_unlocked(prompt, new_thread=new_thread, chat=chat, files=files, state=state, chat_id=chat_id, budget_s=budget_s, turn_token=turn_token, route_key=route_key)
         finally:
             _TURN_STATUS.update({"in_turn": False, "started_at": 0})
 
 
-def _muse_turn_bubbles_unlocked(prompt, new_thread=False, chat=None, files=None, state=None, chat_id=None, budget_s=_LONG_TURN_BUDGET_S, turn_token=None):
+def _muse_turn_bubbles_unlocked(prompt, new_thread=False, chat=None, files=None, state=None, chat_id=None, budget_s=_LONG_TURN_BUDGET_S, turn_token=None, route_key=None):
     """Send a prompt and wait for the full reply, however long the turn takes.
 
     Returns (bubbles, completed). On completion bubbles holds every reply
@@ -1053,6 +1060,17 @@ def _muse_turn_bubbles_unlocked(prompt, new_thread=False, chat=None, files=None,
     returned. Raises on send/wait failure (the caller sends the error
     reply as before).
     """
+    # Isolation re-resolve at send time (turns are serialized, so a
+    # provisioning first turn has captured its thread by now): a mapped
+    # chat always targets its dedicated thread; an unmapped chat always
+    # provisions a new one. Ambient/main is never a valid target.
+    if state is not None and chat_id is not None and not new_thread and chat is None:
+        with _STATE_LOCK:
+            _e = _chat_thread_entry(state, chat_id, {"key": route_key} if route_key else None)
+            if _e.get("chat"):
+                chat = _e["chat"]
+            else:
+                new_thread = True
     # Retry transient send failures (same policy as _muse_chat_unlocked): a
     # 502/503/504 or connection error on the first send (e.g. cold browser
     # after idle-down) must not fail the whole turn. _is_transient_error
@@ -1063,6 +1081,20 @@ def _muse_turn_bubbles_unlocked(prompt, new_thread=False, chat=None, files=None,
         try:
             send = muse_send(prompt, new_thread=new_thread, chat=chat, files=files, state=state)
         except Exception as e:
+            # Deleted dedicated thread: clear mapping, provision fresh
+            # once — never fall back to ambient/main.
+            if isinstance(chat, str) and chat.startswith("http") and _attempt == 0 and \
+                    any(w in str(e).lower() for w in ("404", "not found", "no such", "deleted")):
+                log.warning("isolation: dedicated thread gone for chat %s; provisioning fresh", chat_id)
+                if state is not None and chat_id is not None:
+                    with _STATE_LOCK:
+                        _e = _chat_thread_entry(state, chat_id, {"key": route_key} if route_key else None)
+                        _e["chat"] = None
+                        _e["new_thread"] = True
+                        save_state(state)
+                chat = None
+                new_thread = True
+                continue
             # Cold start: if the browser was idle-down, a 500 is the
             # driver failing before the prompt was submitted, so it is
             # safe to retry (see _is_transient_error).
@@ -1090,6 +1122,28 @@ def _muse_turn_bubbles_unlocked(prompt, new_thread=False, chat=None, files=None,
             break
         time.sleep(5 * (_attempt + 1))
     thread_url = (send or {}).get("threadUrl") if isinstance(send, dict) else None
+    # Isolation capture/assert: record the dedicated thread for this
+    # Telegram chat, and fail loud if a mapped chat's prompt landed on
+    # a different thread (never read/deliver another chat's reply).
+    if state is not None and chat_id is not None and thread_url:
+        if isinstance(chat, str) and chat.startswith("http") and \
+                chat.rstrip("/") != str(thread_url).rstrip("/"):
+            raise RuntimeError(
+                "isolation: prompt for chat %s landed on %s, expected %s"
+                % (chat_id, thread_url, chat))
+        if "/thread/" not in str(thread_url):
+            log.warning("isolation: refusing to persist non-thread URL %s for chat %s",
+                        thread_url, chat_id)
+        else:
+          with _STATE_LOCK:
+            _entry = _chat_thread_entry(
+                state, chat_id, {"key": route_key} if route_key else None)
+            if _entry.get("chat") != thread_url:
+                _entry["chat"] = thread_url
+                _entry["new_thread"] = False
+                save_state(state)
+                log.info("isolation: chat %s -> dedicated thread %s",
+                         route_key or chat_id, thread_url)
     if isinstance(send, dict) and send.get("sent") is False:
         # The prompt never left the composer (e.g. a cold browser + new
         # thread where typing went nowhere). All 3 send attempts exhausted.
@@ -1599,27 +1653,72 @@ def save_state(state):
     os.replace(tmp, STATE_FILE)
 
 
-def _chat_thread_entry(state, chat_id):
-    """Per-chat Muse thread target for one Telegram chat.
+def _route_meta(update):
+    """Isolation routing identity for one Telegram update.
 
-    chat/new_thread used to be single process-global keys in state,
-    so a /new in the owner DM retargeted the next group turn and vice
-    versa. Each chat now keeps its own entry under
-    state["chat_threads"][str(chat_id)] = {"new_thread": bool,
-    "chat": str|None}. Old state.json files without "chat_threads"
-    start empty (fresh defaults); the legacy top-level "new_thread"
-    / "chat" keys are no longer read.
+    Key = chat_id, plus :topic_id for supergroup topics, so every DM,
+    group, channel and topic owns a separate Muse thread. Label/type
+    are display metadata only; the numeric id is the stable identity
+    across renames.
+    """
+    msg = (update or {}).get("message") or (update or {}).get("edited_message") \
+        or (update or {}).get("channel_post") or {}
+    chat = msg.get("chat", {}) if isinstance(msg, dict) else {}
+    chat_id = chat.get("id")
+    topic = msg.get("message_thread_id") if isinstance(msg, dict) else None
+    # General topic (1) is the group itself, not a separate chat.
+    if topic == 1:
+        topic = None
+    key = str(chat_id) if topic is None else "%s:%s" % (chat_id, topic)
+    label = chat.get("title") or chat.get("first_name") or chat.get("username") or ""
+    return {"key": key, "chat_id": chat_id, "topic_id": topic,
+            "type": chat.get("type", ""), "label": label}
+
+
+def _chat_thread_entry(state, chat_id, meta=None):
+    """Persistent routing table entry: Telegram chat -> Muse thread.
+
+    Isolation contract (2026-12-21): an unmapped chat NEVER sends to
+    whatever thread the browser has open (that is how a Telegram DM
+    landed in main chat). New and migrated-unmapped entries force
+    new_thread=True for the first turn; the captured threadUrl then
+    becomes the chat's dedicated thread for every later turn.
     """
     threads = state.get("chat_threads")
     if not isinstance(threads, dict):
         threads = state["chat_threads"] = {}
-    key = str(chat_id)
+    key = (meta or {}).get("key") or str(chat_id)
     entry = threads.get(key)
     if not isinstance(entry, dict):
-        entry = {"new_thread": False, "chat": None}
+        entry = {"new_thread": True, "chat": None, "archived": False,
+                 "created_at": int(time.time())}
         threads[key] = entry
+    if meta:
+        if meta.get("label"):
+            entry["label"] = meta["label"]  # rename updates label, id stable
+        if meta.get("type"):
+            entry["type"] = meta["type"]
+        entry["chat_id"] = meta.get("chat_id", chat_id)
+        entry["topic_id"] = meta.get("topic_id")
+        entry["archived"] = False
+    # Migration: legacy entries with no thread and no new_thread flag
+    # were the ambient/main-chat bug. Force a dedicated thread.
+    if not entry.get("chat") and not entry.get("new_thread"):
+        entry["new_thread"] = True
     return entry
 
+
+def _route_for_thread_url(state, thread_url):
+    """Reverse lookup: which Telegram chat owns this Muse thread?
+    Returns (route_key, entry) or (None, None). Normalizes trailing /."""
+    if not thread_url:
+        return None, None
+    want = str(thread_url).rstrip("/")
+    for key, entry in (state.get("chat_threads") or {}).items():
+        if isinstance(entry, dict) and entry.get("chat"):
+            if str(entry["chat"]).rstrip("/") == want:
+                return key, entry
+    return None, None
 
 def text_digest(text):
     return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
@@ -1984,9 +2083,26 @@ def relay_muse_deltas(state):
                  len(dropped), _RELAY_TRUSTED_CAP, len(new_texts))
         new_texts = new_texts[:_RELAY_TRUSTED_CAP]
 
-    dest = OWNER_ID
+    dest = None
     if pending_fresh and pending_turn.get("chat_id") is not None:
         dest = pending_turn["chat_id"]
+    else:
+        _rk, _re = _route_for_thread_url(state, thread_url)
+        if _re is not None and _re.get("chat_id") is not None:
+            dest = _re["chat_id"]
+        elif os.environ.get("TG_RELAY_MAIN_TO_DM", "").strip().lower() in ("1", "true", "yes", "on"):
+            dest = OWNER_ID
+    if dest is None and new_texts:
+        # Isolation: deltas from main/unmapped thread never mirror into
+        # a Telegram chat. Mark seen so they cannot resurface later.
+        for digest, _text in new_texts:
+            for _d in _relay_digests(_text):
+                if _d not in forwarded_set:
+                    forwarded_set.add(_d)
+                    forwarded.append(_d)
+        log.info("isolation: dropped %d delta(s) from unmapped thread %s",
+                 len(new_texts), thread_url)
+        new_texts = []
     for digest, text in new_texts:
         try:
             ok = send_reply(dest, text)
@@ -2844,11 +2960,18 @@ def check_approval_note(chat_id):
     except Exception as e:
         log.warning("Always-allow auto-approve check failed: %s", e)
     display = _approval_display(data)
+    # One collapsed message: note + decide buttons + Mini App button.
+    # (Was: note here, then a second Web App button DM to the owner —
+    # two pings, and the button landed in DM even for a group origin.)
+    _kb = approval_keyboard()["inline_keyboard"]
+    _mini = miniapp_keyboard()
+    if _mini:
+        _kb = _kb + _mini["inline_keyboard"]
     send_reply(
         chat_id,
         display +
         "\n\nReply /approve to allow it, /always_allow to always allow it, or /deny to refuse.",
-        reply_markup=approval_keyboard(),
+        reply_markup={"inline_keyboard": _kb},
     )
     # Re-verify immediately before sending the button: the approval may
     # have died between the read above and now, and a button for a dead
@@ -2865,14 +2988,7 @@ def check_approval_note(chat_id):
         clear_webapp_approval_dedupe()
         log.info("Approval gone on re-check, Web App button skipped")
         return
-    # Also DM the owner the Web App approval button (Approve / Always
-    # approve / Deny). Best-effort: a sender failure must never break
-    # the text note above or the daemon loop. The button text carries
-    # the same WHAT as the note, so the Web App form shows it too.
-    try:
-        send_webapp_approval_button(_approval_display(fresh)[:2000])
-    except Exception as e:
-        log.warning("Web App approval button (auto note) failed: %s", e)
+    # Web App button already collapsed into the note above.
 
 
 def handle_callback_query(data, chat_id, message_id, callback_id, from_id, state):
@@ -3304,7 +3420,7 @@ def chat_context_header(update):
     in a one-on-one DM with the owner. Every Muse turn now gets this header
     first, so group replies read like group replies, not DMs.
     """
-    msg = update.get("message") or update.get("edited_message") or {}
+    msg = update.get("message") or update.get("edited_message") or update.get("channel_post") or {}
     chat = msg.get("chat", {})
     sender = msg.get("from", {})
     chat_type = chat.get("type", "")
@@ -3338,6 +3454,13 @@ def classify(update):
         chat = msg.get("chat", {})
         return ("callback", (chat.get("id"), cb.get("id"), msg.get("message_id"), cb.get("data") or "", (cb.get("from") or {}).get("id")))
     msg = update.get("message") or update.get("edited_message")
+    if not msg and update.get("channel_post"):
+        # Channels get their own isolated thread too, but only when the
+        # operator opts in: every channel post would otherwise trigger
+        # a turn (and a bot-authored post could loop).
+        if os.environ.get("TG_CHANNEL_TURNS", "").strip().lower() not in ("1", "true", "yes", "on"):
+            return ("ignore", None)
+        msg = update["channel_post"]
     if not msg:
         return ("ignore", None)
     # Stale-edit guard: only act on edits made within the recency window.
@@ -3361,6 +3484,8 @@ def classify(update):
         if sender.get("id") != OWNER_ID:
             log.info("Ignoring DM from non-owner %s", sender.get("id"))
             return ("ignore", None)
+    elif chat_type == "channel":
+        pass  # channel post, opt-in checked above; no mention possible
     else:
         # Group / supergroup: only when @mentioned by full username OR short alias.
         # Text-based (like the old bridge) so a typed "@Example" with no mention
@@ -3414,7 +3539,7 @@ def classify(update):
     return ("prompt", (chat_id, text, [], msg.get("message_id")))
 
 
-def queued_prompt_batch(updates, current_index, chat_id):
+def queued_prompt_batch(updates, current_index, chat_id, route_key=None):
     """Collect consecutive text prompts for one chat into one Muse turn."""
     batch = []
     consumed_ids = set()
@@ -3423,13 +3548,15 @@ def queued_prompt_batch(updates, current_index, chat_id):
         kind, data = classify(update)
         if kind != "prompt" or data[0] != chat_id or len(batch) >= DM_BATCH_MAX:
             break
+        if route_key is not None and _route_meta(update)["key"] != route_key:
+            break  # topics never batch across isolation boundaries
         consumed_ids.add(update["update_id"])
         batch.append((update["update_id"] + 1, data[1], data[3]))
     return batch, consumed_ids
 
 
 def process_text_turn(chat_id, prompt, message_id, batch_offset, prompts,
-                      voice_once, new_thread, chat, state, received_at=0.0, ack_at=0.0, batch_offsets=None):
+                      voice_once, new_thread, chat, state, received_at=0.0, ack_at=0.0, batch_offsets=None, route_key=None):
     """Finish a text turn outside the poll loop so commands stay responsive.
 
     received_at/ack_at (epoch seconds, 0 = unknown) are for the P1 latency
@@ -3445,7 +3572,7 @@ def process_text_turn(chat_id, prompt, message_id, batch_offset, prompts,
         try:
             bubbles, completed = muse_turn_bubbles(
                 prompt, new_thread=new_thread, chat=chat, state=state,
-                chat_id=chat_id, turn_token=turn_token)
+                chat_id=chat_id, turn_token=turn_token, route_key=route_key)
             return {"ok": bool(completed and bubbles),
                     "bubbles": bubbles, "muse_ok": completed}
         except Exception as e:
@@ -3715,7 +3842,7 @@ def main():
         try:
             updates = tg_call(
                 "getUpdates",
-                {"offset": offset, "timeout": POLL_TIMEOUT, "allowed_updates": ["message", "callback_query"]},
+                {"offset": offset, "timeout": POLL_TIMEOUT, "allowed_updates": ["message", "callback_query", "my_chat_member", "channel_post"]},
                 timeout=POLL_TIMEOUT + 15,
             )
         except urllib.error.HTTPError as e:
@@ -3768,6 +3895,19 @@ def main():
             # the unanswered update and the reply gets delivered.
             offset = next_offset
             try:
+                if update.get("my_chat_member"):
+                    _mcm = update["my_chat_member"]
+                    _cid = (_mcm.get("chat") or {}).get("id")
+                    _status = ((_mcm.get("new_chat_member") or {}).get("status") or "")
+                    if _cid is not None:
+                        with _STATE_LOCK:
+                            _e = _chat_thread_entry(state, _cid, _route_meta({"message": {"chat": _mcm.get("chat") or {}}}))
+                            if _status in ("left", "kicked"):
+                                _e["archived"] = True
+                                log.info("isolation: bot %s chat %s; thread archived", _status, _cid)
+                            save_state(state)
+                    _mark_offsets_done(state, next_offset)
+                    continue
                 kind, data = classify(update)
                 if kind == "ignore":
                     _mark_offsets_done(state, next_offset)
@@ -3834,7 +3974,7 @@ def main():
                         # delivers the late reply.
                         # Reserve the turn before calling Muse so another update
                         # cannot start a competing turn for this chat.
-                        turn_entry = _chat_thread_entry(state, chat_id)
+                        turn_entry = _chat_thread_entry(state, chat_id, _route_meta(update))
                         turn_chat = turn_entry.get("chat")
                         new_thread = turn_entry.get("new_thread", False)
                         turn_entry["new_thread"] = False
@@ -3844,7 +3984,7 @@ def main():
                             new_thread=new_thread,
                             chat=turn_chat,
                             state=state,
-                            chat_id=chat_id,
+                            chat_id=chat_id, route_key=_route_meta(update)["key"],
                             budget_s=300,
                             turn_token=turn_token,
                         )
@@ -3898,7 +4038,7 @@ def main():
                         # delivers the late reply.
                         # Reserve the turn before calling Muse so another update
                         # cannot start a competing turn for this chat.
-                        turn_entry = _chat_thread_entry(state, chat_id)
+                        turn_entry = _chat_thread_entry(state, chat_id, _route_meta(update))
                         turn_chat = turn_entry.get("chat")
                         new_thread = turn_entry.get("new_thread", False)
                         turn_entry["new_thread"] = False
@@ -3909,7 +4049,7 @@ def main():
                             chat=turn_chat,
                             files=local_paths,
                             state=state,
-                            chat_id=chat_id,
+                            chat_id=chat_id, route_key=_route_meta(update)["key"],
                             budget_s=300,
                             turn_token=turn_token,
                         )
@@ -3954,7 +4094,8 @@ def main():
                 # Plain text prompt (supports a "voice " one-shot prefix).
                 chat_id, text, _files, message_id = data
                 batch, consumed_ids = queued_prompt_batch(
-                    updates, update_index, chat_id
+                    updates, update_index, chat_id,
+                    route_key=_route_meta(update)["key"],
                 )
                 batched_update_ids.update(consumed_ids)
                 batch_offsets = [o for o, _, _ in batch]
@@ -4006,7 +4147,7 @@ def main():
                 except Exception as e:
                     log.warning("prompt acknowledgement failed: %s", e)
                 with _STATE_LOCK:
-                    turn_entry = _chat_thread_entry(state, chat_id)
+                    turn_entry = _chat_thread_entry(state, chat_id, _route_meta(update))
                     new_thread = turn_entry.get("new_thread", False)
                     chat = turn_entry.get("chat")
                     # Reserve /new for this prompt before the worker starts. This
@@ -4020,6 +4161,7 @@ def main():
                     voice_once, new_thread, chat, state,
                     received_at, ack_at,
                     batch_offsets=batch_offsets,
+                    route_key=_route_meta(update)["key"],
                 )
                 fut._tg_chat_id = chat_id  # D5: lets _turn_done_callback tell the user on worker death
                 fut.add_done_callback(_turn_done_callback)
