@@ -694,6 +694,27 @@ function pendingStoreKey() {
   return "muse:pending:" + String(bot || "");
 }
 
+// Truncate the outbox to PENDING_MAX without ever dropping an unsent
+// record while a sent one can go first: a dropped "sending"/"failed"
+// record is a lost message with no retry path; a dropped "sent" record
+// is only a missing optimistic bubble (server history has the message).
+function trimPending(list) {
+  const arr = Array.isArray(list) ? list.slice() : [];
+  while (arr.length > PENDING_MAX) {
+    let idx = -1;
+    for (let i = 0; i < arr.length; i++) {
+      if (arr[i] && arr[i].status === "sent") { idx = i; break; }
+    }
+    if (idx === -1) {
+      for (let i = 0; i < arr.length; i++) {
+        if (arr[i] && arr[i].status === "failed") { idx = i; break; }
+      }
+    }
+    arr.splice(idx === -1 ? 0 : idx, 1);
+  }
+  return arr;
+}
+
 function readPendingSync() {
   let list = [];
   try {
@@ -712,16 +733,25 @@ function readPendingSync() {
     if (r.status !== "sending" && r.status !== "sent" && r.status !== "failed") r.status = "sent";
     kept.push(r);
   }
-  return kept.slice(-PENDING_MAX);
+  return trimPending(kept);
 }
 
 function writePendingSync(list) {
-  const arr = Array.isArray(list) ? list.slice(-PENDING_MAX) : [];
-  try { localStorage.setItem(pendingStoreKey(), JSON.stringify(arr)); } catch (e) {}
+  const arr = trimPending(list);
+  let persisted = true;
+  try { localStorage.setItem(pendingStoreKey(), JSON.stringify(arr)); }
+  catch (e) {
+    // Storage full/blocked: the outbox record is NOT durable. Say so
+    // (return value + console) instead of pretending the send is safe;
+    // the CloudStorage mirror below is then the only copy.
+    persisted = false;
+    try { console.warn("[miniapp] outbox persist failed", e && e.name); } catch (e2) {}
+  }
   // Async CloudStorage mirror (best effort; localStorage is the source of
   // truth for the synchronous render paths). cloudSet falls back to
   // localStorage itself, so this never loses the record.
   try { cloudSet(pendingStoreKey(), JSON.stringify(arr)); } catch (e) {}
+  return persisted;
 }
 
 function upsertPending(rec) {
@@ -5506,16 +5536,21 @@ async function recoverPendingAdoption(chats) {
       } catch (e) {}
     }
     if (promptTitle && Array.isArray(chats)) {
-      const prompt = rec.prompt.trim();
-      const head = prompt.slice(0, 40).toLowerCase();
+      // Title fallback is a guess: only an EXACT, UNIQUE title match is
+      // safe. Prefix matching adopted the wrong chat when two prompts
+      // shared an opening (or a short title prefixed the prompt).
+      const prompt = rec.prompt.trim().toLowerCase();
+      let match = null;
+      let matches = 0;
       for (let i = 0; i < chats.length; i++) {
         const title = threadTitleOf(chats[i]);
         if (!title) continue;
-        const t = title.toLowerCase();
-        if (t === prompt.toLowerCase() || t.startsWith(head) || prompt.toLowerCase().startsWith(t)) {
-          return { target: threadTargetOf(chats[i]), title: title };
+        if (title.toLowerCase() === prompt) {
+          matches += 1;
+          match = { target: threadTargetOf(chats[i]), title: title };
         }
       }
+      if (matches === 1) return match;
     }
     return null;
   } catch (e) { return null; }
@@ -5921,7 +5956,6 @@ const miniAppExports = {
   dedupeAgainstDom: dedupeAgainstDom,
   scheduleStreamReconnect: scheduleStreamReconnect,
   MINIAPP_BUILD: MINIAPP_BUILD,
-  __setSessionToken: function (t) { sessionToken = t; },
   readPendingSync: readPendingSync,
   writePendingSync: writePendingSync,
   pendingForThread: pendingForThread,
@@ -5930,6 +5964,15 @@ const miniAppExports = {
   retryPendingSend: retryPendingSend,
   failPendingSend: failPendingSend
 };
+
+// Test-only mutator: never publish a session-token setter into the
+// live Telegram WebView (any injected script could hijack the session).
+// Node/vm test harnesses opt in via window.__MINIAPP_TEST__ or module.
+if ((typeof window !== "undefined" && window.__MINIAPP_TEST__) ||
+    (typeof module !== "undefined" && module.exports)) {
+  miniAppExports.__setSessionToken = function (t) { sessionToken = t; };
+}
+miniAppExports.trimPending = trimPending;
 
 if (typeof window !== "undefined") {
   window.MiniApp = miniAppExports;
