@@ -120,3 +120,26 @@ used to silently disappear. It is now self-healing:
 - 2026-12-01 ~16:53 UTC: throttle fix applied live via patch script
   (tri-state `probe_approval()`, `note_clear()` streak of 3).
 - 2026-12-01: committed here with the fix, plus units and tests.
+
+## Browser-MCP watchdog restart authorization (least privilege)
+
+browser_mcp_watchdog.py restarts a wedged bot with a plain
+systemctl restart by default: no sudo, no root. That only works if a
+polkit rule grants the watchdog user the restart verb on exactly the
+guarded units. Install the generalized template
+browser-mcp-watchdog.polkit.rules.example: replace the placeholder
+user and unit list with your watchdog User= and the muse_service /
+daemon_service units from your config, copy it to
+/etc/polkit-1/rules.d/50-browser-mcp-watchdog.rules (root-owned, 0644).
+polkit picks it up automatically.
+
+Verify as the watchdog user, without sudo: restarting a listed unit
+succeeds; restarting an unlisted unit, or any other verb (stop,
+start), is denied. Without the rule the watchdog fails loud (real
+return code, short retry cooldown, escalation) instead of claiming a
+restart the OS refused.
+
+restart_use_sudo: true in the watchdog config is an explicit opt-in
+fallback for hosts where polkit rules cannot be deployed. It requires a
+passwordless sudo grant and is broader than the polkit rule; prefer the
+rule.

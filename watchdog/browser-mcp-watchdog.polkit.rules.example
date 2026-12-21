@@ -1,0 +1,34 @@
+// Browser-MCP watchdog polkit rule (template — placeholders only).
+//
+// REQUIRED for unattended recovery: the watchdog service runs as a
+// non-root user, and systemctl restart of system units is denied
+// without interactive authentication unless a polkit rule grants it.
+// Without this rule the watchdog can detect a wedge but cannot restart
+// anything (it now fails loud and retries instead of entering
+// cooldown, but it still cannot recover the bot).
+//
+// Install: replace "watchdog-user" with the User= from
+// browser-mcp-watchdog.service and list exactly the units from your
+// watchdog config (muse_service + daemon_service per bot), then:
+//   sudo cp browser-mcp-watchdog.polkit.rules.example \
+//     /etc/polkit-1/rules.d/50-browser-mcp-watchdog.rules
+//   sudo chown root:root /etc/polkit-1/rules.d/50-browser-mcp-watchdog.rules
+//   sudo chmod 644 /etc/polkit-1/rules.d/50-browser-mcp-watchdog.rules
+// polkitd picks the rule up automatically; no restart needed.
+// Verify as the watchdog user (no sudo): restarting a listed unit
+// succeeds, restarting any other unit is still denied.
+//
+// Least privilege: one user, verb "restart" only, listed units only.
+// Do not run the watchdog as root instead.
+polkit.addRule(function(action, subject) {
+    if (action.id !== "org.freedesktop.systemd1.manage-units") return;
+    if (subject.user !== "watchdog-user") return;
+    if (action.lookup("verb") !== "restart") return;
+    var units = [
+        "muse-mcp@example-bot.service",
+        "telegram-daemon@example-bot.service"
+    ];
+    if (units.indexOf(action.lookup("unit")) !== -1) {
+        return polkit.Result.YES;
+    }
+});

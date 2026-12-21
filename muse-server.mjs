@@ -14,6 +14,8 @@
  *   muse_read_last - read the latest assistant message
  *   muse_dump_dom  - diagnostics: transcript HTML + element counts
  *   muse_close     - close the browser
+ *   fleet_usage    - per-agent Muse usage + freshness (read-only,
+ *                    FLEET_USAGE_FILE points at the collector output)
  *
  * Config (env):
  *   MUSE_PROFILE_DIR   dedicated Chrome profile (default: ./.muse-profile)
@@ -27,6 +29,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod'
 import { driver } from './muse-driver.mjs'
 import { startShim } from './muse-openai-shim.mjs'
+import { readFleetUsage } from './fleet-usage.mjs'
 
 const log = (...a) => console.error('[muse-mcp]', ...a)
 const asText = (obj) => ({ content: [{ type: 'text', text: JSON.stringify(obj, null, 2) }] })
@@ -50,6 +53,18 @@ export function buildServer() {
       inputSchema: {},
     },
     wrap(async () => driver.status()),
+  )
+
+  server.registerTool(
+    'fleet_usage',
+    {
+      title: 'Fleet usage',
+      description: 'Current Muse usage for every agent (or one named agent): weekly % used, weekly reset, additional % used/left, fetched_at, and status ok/stale/missing/error with a stale flag (older than 2h). Read-only, no secrets. Use before routing work by headroom.',
+      inputSchema: {
+        agent: z.string().optional().describe('One agent name; omit for all agents.'),
+      },
+    },
+    wrap(async ({ agent }) => readFleetUsage(agent)),
   )
 
   server.registerTool(

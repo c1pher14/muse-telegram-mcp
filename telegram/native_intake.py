@@ -36,8 +36,8 @@ def task_id_for(bot: str, chat_id: int | str, first_update_id: int | str) -> str
 class NativeConfig:
     native_intake: bool = False
     target_bot: str = ""
-    timeout_s: int = 90
-    poll_s: int = 2
+    timeout_s: int = 30
+    poll_s: float = 0.5
     a2a_client: str = ""
     a2a_url: str = ""
     key_file: str = ""
@@ -58,11 +58,17 @@ class NativeConfig:
             except (TypeError, ValueError):
                 return default
 
+        def fnum(name: str, default: float) -> float:
+            try:
+                return float(os.environ.get(name, default).strip())
+            except (TypeError, ValueError):
+                return default
+
         return cls(
             native_intake=flag("NATIVE_INTAKE", "0"),
             target_bot=os.environ.get("NATIVE_TARGET_BOT", ""),
-            timeout_s=num("NATIVE_TIMEOUT_S", 90),
-            poll_s=num("NATIVE_POLL_S", 2),
+            timeout_s=num("NATIVE_TIMEOUT_S", 30),
+            poll_s=fnum("NATIVE_POLL_S", 0.5),
             a2a_client=os.environ.get("NATIVE_A2A_CLIENT", ""),
             a2a_url=os.environ.get("NATIVE_A2A_URL", ""),
             key_file=os.environ.get("NATIVE_A2A_KEY_FILE", ""),
