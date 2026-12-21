@@ -7,6 +7,7 @@ stall or failure. First reply wins; never duplicate, never lose.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
@@ -46,6 +47,7 @@ class NativeConfig:
     frm: str = "native-intake"
     state_file: str = ""
     log_file: str = ""
+    inprocess_get: bool = True
 
     @classmethod
     def from_env(cls) -> "NativeConfig":
@@ -77,6 +79,7 @@ class NativeConfig:
             frm=os.environ.get("NATIVE_A2A_FROM", "native-intake"),
             state_file=os.environ.get("NATIVE_STATE_FILE", ""),
             log_file=os.environ.get("NATIVE_LOG_FILE", ""),
+            inprocess_get=flag("NATIVE_INPROCESS_GET", "1"),
         )
 
 
@@ -97,6 +100,11 @@ class NativeIntake:
         self._lock = threading.Lock()
         self._state: dict[str, dict[str, Any]] = {}
         self._state_loaded = False
+        self._client_mod: Any = None
+        self._client_mod_tried = False
+        self._bearer_key: Optional[str] = None
+        self.poll_stats = {"polls": 0, "subprocess_polls": 0,
+                           "inprocess_polls": 0, "poll_ms_total": 0.0}
 
     # ------------------------------------------------------------------ #
     # State helpers
@@ -236,6 +244,94 @@ class NativeIntake:
             return None
         return self._first_json_object(proc.stdout)
 
+    def _load_client_module(self) -> Any:
+        """Import the A2A client once for in-process tasks/get polls.
+
+        The send path stays a subprocess (signing counters are safer in
+        the client's own process/flock). Polling via subprocess cost a
+        Python interpreter spawn every poll_s; the client exposes
+        rpc(url, method, params, key) so a get is one HTTP call.
+        Returns None (subprocess fallback) on any failure.
+        """
+        if self._client_mod_tried:
+            return self._client_mod
+        self._client_mod_tried = True
+        if not self.cfg.inprocess_get or not self.cfg.a2a_client:
+            return None
+        try:
+            spec = importlib.util.spec_from_file_location(
+                "native_a2a_client", self.cfg.a2a_client)
+            if spec is None or spec.loader is None:
+                return None
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            if not callable(getattr(mod, "rpc", None)):
+                return None
+            if self.cfg.key_file:
+                with open(self.cfg.key_file, "r", encoding="utf-8") as fh:
+                    self._bearer_key = fh.read().strip() or None
+            self._client_mod = mod
+        except Exception:
+            self._client_mod = None
+            self._bearer_key = None
+        return self._client_mod
+
+    def _get_task_raw(self, task_id: str) -> Optional[dict[str, Any]]:
+        """One tasks/get, in-process when possible. Updates poll_stats."""
+        started = time.monotonic()
+        self.poll_stats["polls"] += 1
+        mod = self._load_client_module()
+        raw = None
+        if mod is not None:
+            try:
+                raw = mod.rpc(self.cfg.a2a_url, "tasks/get",
+                              {"id": task_id}, key=self._bearer_key)
+                if isinstance(raw, dict) and "error" not in raw:
+                    self.poll_stats["inprocess_polls"] += 1
+                else:
+                    raw = None
+            except Exception:
+                raw = None
+        if raw is None:
+            self.poll_stats["subprocess_polls"] += 1
+            raw = self._run_get(task_id)
+        self.poll_stats["poll_ms_total"] += (time.monotonic() - started) * 1000.0
+        return raw
+
+    @staticmethod
+    def _extract_stage_times(task_obj: Any, target_bot: str) -> dict[str, Any]:
+        """Claim/turn timestamps from task history when the server stamps
+        them (ts/timestamp/created_at, epoch or ISO). Unknown stays None;
+        never invent a stage time."""
+        out: dict[str, Any] = {"claim_at": None, "turn_start_at": None,
+                               "reply_at": None}
+        if not isinstance(task_obj, dict):
+            return out
+        history = task_obj.get("history")
+        if not isinstance(history, list):
+            return out
+        for msg in history:
+            if not isinstance(msg, dict):
+                continue
+            ts = None
+            for key in ("ts", "timestamp", "created_at", "at"):
+                value = msg.get(key)
+                if isinstance(value, (int, float)) and value > 0:
+                    ts = float(value)
+                    break
+            if ts is None:
+                continue
+            payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else {}
+            state = str(msg.get("state") or payload.get("state") or "")
+            if msg.get("from") == target_bot:
+                if out["claim_at"] is None:
+                    out["claim_at"] = ts
+                if state in ("working", "in_progress", "started") and out["turn_start_at"] is None:
+                    out["turn_start_at"] = ts
+                if isinstance(payload.get("result"), str) and payload["result"]:
+                    out["reply_at"] = ts
+        return out
+
     @staticmethod
     def _first_json_object(text: str) -> Any:
         decoder = json.JSONDecoder()
@@ -309,15 +405,21 @@ class NativeIntake:
         return ok
 
     def fetch_reply(self, task_id: str) -> tuple[str, Optional[str]]:
-        raw = self._run_get(task_id)
+        status, reply, _stages = self.fetch_reply_staged(task_id)
+        return status, reply
+
+    def fetch_reply_staged(self, task_id: str):
+        raw = self._get_task_raw(task_id)
+        empty = {"claim_at": None, "turn_start_at": None, "reply_at": None}
         if raw is None:
-            return "unknown", None
+            return "unknown", None, empty
         task_obj = self._unwrap_task(raw)
         if task_obj is None:
-            return "unknown", None
+            return "unknown", None, empty
         status = self._extract_status(task_obj)
         reply = self._extract_reply(task_obj, self.cfg.target_bot)
-        return status, reply
+        stages = self._extract_stage_times(task_obj, self.cfg.target_bot)
+        return status, reply, stages
 
     def run(
         self,
@@ -338,6 +440,16 @@ class NativeIntake:
             "path": "fallback",
             "reason": "",
             "queue_wait_s": None,
+            "publish_start": None,
+            "publish_done": None,
+            "first_working_at": None,
+            "claim_at": None,
+            "turn_start_at": None,
+            "reply_at": None,
+            "polls": 0,
+            "subprocess_polls": 0,
+            "inprocess_polls": 0,
+            "poll_ms_total": 0.0,
         }
 
         # Dedup: already delivered -> no publish.
@@ -379,10 +491,13 @@ class NativeIntake:
 
         publish_at = self._clock()
         record["a2a_publish"] = publish_at
+        record["publish_start"] = publish_at
+        polls_before = dict(self.poll_stats)
         try:
             published = self.publish(task_id, prompt)
         except Exception:
             published = False
+        record["publish_done"] = self._clock()
         if not published:
             record["reason"] = "publish-failed"
             self._log(record)
@@ -424,19 +539,32 @@ class NativeIntake:
                     pass
                 last_typing = now
 
-            state, reply = self.fetch_reply(task_id)
+            state, reply, stages = self.fetch_reply_staged(task_id)
+            for key in ("claim_at", "turn_start_at", "reply_at"):
+                if record[key] is None and stages.get(key) is not None:
+                    record[key] = stages[key]
+            if state == "working" and record["first_working_at"] is None:
+                record["first_working_at"] = self._clock()
             if state in {"completed", "failed", "canceled"}:
                 break
             if now >= deadline:
                 break
             self._sleep(poll_s)
 
-        # Final check on timeout.
-        if state == "working" or self._clock() >= deadline:
-            state, reply = self.fetch_reply(task_id)
+        # Final check only when not already terminal (an extra poll
+        # after completion is pure added latency).
+        if state not in {"completed", "failed", "canceled"} and (
+                state == "working" or self._clock() >= deadline):
+            state, reply, stages = self.fetch_reply_staged(task_id)
+            for key in ("claim_at", "turn_start_at", "reply_at"):
+                if record[key] is None and stages.get(key) is not None:
+                    record[key] = stages[key]
 
         complete_at = self._clock()
         record["reply_complete"] = complete_at
+        for key in ("polls", "subprocess_polls", "inprocess_polls",
+                    "poll_ms_total"):
+            record[key] = self.poll_stats[key] - polls_before[key]
         if record["queue_wait_s"] is None and ack_at is not None:
             record["queue_wait_s"] = complete_at - ack_at
 
@@ -456,6 +584,16 @@ class NativeIntake:
                     "a2a_publish": publish_at,
                     "reply_complete": complete_at,
                     "queue_wait_s": record["queue_wait_s"],
+                    "publish_start": record["publish_start"],
+                    "publish_done": record["publish_done"],
+                    "first_working_at": record["first_working_at"],
+                    "claim_at": record["claim_at"],
+                    "turn_start_at": record["turn_start_at"],
+                    "reply_at": record["reply_at"],
+                    "polls": record["polls"],
+                    "subprocess_polls": record["subprocess_polls"],
+                    "inprocess_polls": record["inprocess_polls"],
+                    "poll_ms_total": record["poll_ms_total"],
                 },
             }
 
@@ -473,6 +611,16 @@ class NativeIntake:
                     "a2a_publish": publish_at,
                     "reply_complete": complete_at,
                     "queue_wait_s": record["queue_wait_s"],
+                    "publish_start": record["publish_start"],
+                    "publish_done": record["publish_done"],
+                    "first_working_at": record["first_working_at"],
+                    "claim_at": record["claim_at"],
+                    "turn_start_at": record["turn_start_at"],
+                    "reply_at": record["reply_at"],
+                    "polls": record["polls"],
+                    "subprocess_polls": record["subprocess_polls"],
+                    "inprocess_polls": record["inprocess_polls"],
+                    "poll_ms_total": record["poll_ms_total"],
                 },
             }
 

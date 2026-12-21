@@ -14,6 +14,8 @@ Run: python3 test_always_allow.py
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -248,6 +250,26 @@ class TestMaybeAutoApprove(unittest.TestCase):
         self.assertTrue(decided)
         self.assertTrue(info["fallback_once"])
         self.assertEqual(fn.calls, [(True, True), (True, False)])
+
+
+    def test_concurrent_auto_approve_serialized(self):
+        s.record_always("example-bot", CARD_TASKS, DETAIL_TASKS, 111111111, "test")
+        active = {"now": 0, "max": 0}
+        lock = threading.Lock()
+        def decide_fn(always, probe):
+            with lock:
+                active["now"] += 1
+                active["max"] = max(active["max"], active["now"])
+            time.sleep(0.05)
+            with lock:
+                active["now"] -= 1
+            return (True, s.OK, "")
+        threads = [threading.Thread(
+            target=s.maybe_auto_approve,
+            args=("example-bot", CARD_TASKS, decide_fn)) for _ in range(4)]
+        for t in threads: t.start()
+        for t in threads: t.join()
+        self.assertEqual(active["max"], 1)
 
     def test_no_match_prompts_instead(self):
         s.record_always("example-bot", CARD_TASKS, DETAIL_TASKS, 111111111, "test")

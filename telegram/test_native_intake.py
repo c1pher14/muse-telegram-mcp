@@ -249,6 +249,83 @@ class TestNativeIntake(unittest.TestCase):
         self.assertEqual(result["path"], "fallback")
         self.assertEqual(result["reason"], "native-disabled")
 
+    def test_stage_timings_and_poll_stats(self):
+        now = [1000.0]
+        def clock():
+            now[0] += 1.0
+            return now[0]
+        calls = {"get": 0}
+        def runner(cmd, **kwargs):
+            if "send" in cmd:
+                return FakeProc(0, json.dumps(send_shape()))
+            calls["get"] += 1
+            if calls["get"] == 1:
+                task = {"id": "t-1", "status": "working", "history": [
+                    {"from": "target-bot", "state": "working", "ts": 1005.0,
+                     "payload": {}}]}
+            else:
+                task = {"id": "t-1", "status": "completed", "history": [
+                    {"from": "target-bot", "state": "working", "ts": 1005.0,
+                     "payload": {}},
+                    {"from": "target-bot", "ts": 1010.0,
+                     "payload": {"result": "reply text"}}]}
+            return FakeProc(0, json.dumps(get_shape(task)))
+        self.cfg.inprocess_get = False
+        intake = self._make_intake(runner, clock=clock)
+        result = intake.run("t-1", "hi", recv_at=999.0, ack_at=999.5)
+        self.assertEqual(result["path"], "native")
+        t = result["timings"]
+        self.assertIsNotNone(t["publish_start"])
+        self.assertGreaterEqual(t["publish_done"], t["publish_start"])
+        self.assertIsNotNone(t["first_working_at"])
+        self.assertEqual(t["claim_at"], 1005.0)
+        self.assertEqual(t["turn_start_at"], 1005.0)
+        self.assertEqual(t["reply_at"], 1010.0)
+        self.assertEqual(t["polls"], 2)
+        self.assertEqual(t["subprocess_polls"], 2)
+        self.assertEqual(t["inprocess_polls"], 0)
+
+    def test_inprocess_get_avoids_subprocess_poll(self):
+        client = os.path.join(self.tmpdir, "fake_client.py")
+        with open(client, "w") as fh:
+            fh.write(
+                "def rpc(url, method, params, key=None, rpc_id=1, insecure=False):\n"
+                "    assert method == 'tasks/get'\n"
+                "    return {'result': {'task': {'id': params['id'],"
+                " 'status': 'completed', 'history': ["
+                "{'from': 'target-bot', 'payload': {'result': 'inproc'}}]}}}\n")
+        key = os.path.join(self.tmpdir, "key")
+        with open(key, "w") as fh:
+            fh.write("bearer-test\n")
+        self.cfg.a2a_client = client
+        self.cfg.key_file = key
+        self.cfg.inprocess_get = True
+        def runner(cmd, **kwargs):
+            if "send" in cmd:
+                return FakeProc(0, json.dumps(send_shape()))
+            raise AssertionError("subprocess get must not run")
+        intake = self._make_intake(runner)
+        result = intake.run("t-1", "hi")
+        self.assertEqual(result["reply"], "inproc")
+        self.assertEqual(result["timings"]["inprocess_polls"], 1)
+        self.assertEqual(result["timings"]["subprocess_polls"], 0)
+
+    def test_inprocess_get_failure_falls_back_to_subprocess(self):
+        client = os.path.join(self.tmpdir, "broken_client.py")
+        with open(client, "w") as fh:
+            fh.write("def rpc(*a, **k):\n    raise RuntimeError('down')\n")
+        self.cfg.a2a_client = client
+        self.cfg.key_file = ""
+        self.cfg.inprocess_get = True
+        def runner(cmd, **kwargs):
+            if "send" in cmd:
+                return FakeProc(0, json.dumps(send_shape()))
+            return FakeProc(0, json.dumps(get_shape()))
+        intake = self._make_intake(runner)
+        result = intake.run("t-1", "hi")
+        self.assertEqual(result["path"], "native")
+        self.assertEqual(result["timings"]["subprocess_polls"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

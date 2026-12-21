@@ -46,6 +46,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -679,7 +680,26 @@ def decide_user_always(bot, card_text, decide_fn, user_id=None, source="",
                                  "task": None, "record": None}
 
 
+_AUTO_APPROVE_LOCKS = {}
+_AUTO_APPROVE_LOCKS_GUARD = threading.Lock()
+
+
+def _auto_approve_lock(bot):
+    with _AUTO_APPROVE_LOCKS_GUARD:
+        return _AUTO_APPROVE_LOCKS.setdefault(bot, threading.Lock())
+
+
 def maybe_auto_approve(bot, card_text, decide_fn, extra_labels=""):
+    # Serialize per bot: daemon and approval-watch can race the same
+    # card; the probe IS a decide when an Always button exists, so two
+    # concurrent probes could double-decide. Second caller re-checks
+    # after the first finishes and sees the card gone/no-match.
+    with _auto_approve_lock(bot):
+        return _maybe_auto_approve_locked(bot, card_text, decide_fn,
+                                          extra_labels)
+
+
+def _maybe_auto_approve_locked(bot, card_text, decide_fn, extra_labels=""):
     """Auto-decide a pending approval under a stored always-allow.
 
     Used by the prompters (daemon check_approval_note, approval-block

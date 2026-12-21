@@ -274,7 +274,7 @@ def _native_attempt(chat_id, prompt, voice_once, new_thread, chat,
     Never raises.
     """
     out = {"action": "browser", "bubbles": None, "task_id": None,
-           "intake": None, "published": False}
+           "intake": None, "published": False, "timings": None}
     if voice_once or new_thread or chat is not None:
         return out
     intake, mod, target = _native_intake()
@@ -315,6 +315,7 @@ def _native_attempt(chat_id, prompt, voice_once, new_thread, chat,
         log.exception("native intake: run raised for %s; browser path", task_id)
         out["published"] = True
         return out
+    out["timings"] = result.get("timings")
     reason = result.get("reason") or ""
     if result.get("path") == "native" and result.get("reply"):
         out.update(action="native", bubbles=[result["reply"]], published=True)
@@ -3251,6 +3252,10 @@ def process_text_turn(chat_id, prompt, message_id, batch_offset, prompts,
     nat = _native_attempt(chat_id, prompt, voice_once, new_thread, chat,
                           batch_offset, prompts, received_at, ack_at,
                           first_update_id)
+    if nat.get("timings"):
+        _timing("native_stages", message_id, task_id=nat["task_id"],
+                **{k: v for k, v in nat["timings"].items()
+                   if isinstance(v, (int, float))})
     if nat["action"] == "already":
         # Redelivery of a turn whose native reply was already sent:
         # advance offsets, send nothing (never duplicate).
@@ -3305,6 +3310,9 @@ def process_text_turn(chat_id, prompt, message_id, batch_offset, prompts,
                                   nat["task_id"])
     try:
         delivered = send_muse_bubbles(chat_id, bubbles, message_id)
+        if delivered:
+            _timing("telegram_sent", message_id,
+                    native_path=native_path)
         reply = "\n\n".join(delivered)
         _suppress_relay_replies(state, delivered)
         if delivered and len(delivered) == len([b for b in bubbles if str(b or "").strip()]):
