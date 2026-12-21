@@ -1885,12 +1885,18 @@ def relay_muse_deltas(state):
     if pending_fresh and new_texts:
         log.info("Muse delta relay: delivering %d deltas for pending turn "
                  "despite untrusted (%s)", len(new_texts), ", ".join(untrusted))
-    if untrusted and len(new_texts) > 1 and not pending_fresh:
-        # Backlog by definition: never deliver any of it. A singleton
-        # below still goes out, bounded to 1.
+    if untrusted and new_texts and not pending_fresh:
+        # Backlog by definition: never deliver any of it, singleton
+        # included. After a cold baseline-EMPTY start the transcript
+        # renders gradually, so old messages re-surface one per poll;
+        # delivering that singleton is the duplicate-minutes-later
+        # leak. A genuine long-turn reply is covered by pending_fresh;
+        # anything else dropped here remains visible in the Muse app.
         for digest, _text in new_texts:
-            forwarded_set.add(digest)
-            forwarded.append(digest)
+            for _d in _relay_digests(_text):
+                if _d not in forwarded_set:
+                    forwarded_set.add(_d)
+                    forwarded.append(_d)
         log.info("Muse delta relay: dropped whole batch of %d stale deltas "
                  "(untrusted: %s)", len(new_texts), ", ".join(untrusted))
         new_texts = []

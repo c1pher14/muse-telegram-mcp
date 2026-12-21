@@ -180,3 +180,18 @@ class TestNotifyAndRaceGate(unittest.TestCase):
         with patch.dict(os.environ, {"NATIVE_RACE": "1",
                 "NATIVE_RACE_ALLOW_DUPLICATE_EXECUTION": "1"}):
             self.assertTrue(d._native_race_enabled())
+
+
+class TestRelayUntrustedSingleton(unittest.TestCase):
+    def test_cold_baseline_singleton_not_forwarded(self):
+        state = {"browser_state": "idle-down", "relay_last_ok_at": 0}
+        sent = []
+        with patch.object(d, "muse_health", return_value={"browserRunning": True}), \
+             patch.object(d, "muse_get", return_value={
+                 "messages": ["old reply"], "origins": ["shim"],
+                 "threadUrl": "https://example.invalid/chat/1"}), \
+             patch.object(d, "send_reply", lambda *a, **k: sent.append(a) or True), \
+             patch.object(d, "save_state", lambda s: None):
+            d.relay_muse_deltas(state)
+        self.assertEqual(sent, [])
+        self.assertTrue(state.get("relay_forwarded"))
