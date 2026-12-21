@@ -329,6 +329,80 @@ def _native_attempt(chat_id, prompt, voice_once, new_thread, chat,
     return out
 
 
+def _native_race_enabled():
+    return os.environ.get("NATIVE_RACE", "").strip().lower() in (
+        "1", "true", "yes", "on")
+
+
+def _first_reply_wins(native_fn, browser_fn, timeout_s=180.0):
+    """Race native vs browser turns; first successful reply wins.
+
+    Exactly-once: a claim lock ensures only one winner is ever
+    returned for delivery, even if both finish in the same instant.
+    A failure from one path does not end the race while the other is
+    still running. Loser results are returned in "loser" for dedup
+    bookkeeping (mark native delivered / suppress relay) but must
+    never be sent. Known side effect: the browser prompt may already
+    be in the Muse thread when native wins; its reply is discarded
+    and relay-suppressed by the caller.
+    Returns {winner, bubbles, muse_ok, native, loser, error}.
+    """
+    import queue as _queue
+    results = _queue.Queue()
+    claim = threading.Lock()
+    claimed = {"winner": None}
+
+    def run(name, fn):
+        try:
+            outcome = fn()
+        except Exception as exc:  # never let a racer kill the turn
+            outcome = {"ok": False, "bubbles": None, "error": str(exc)}
+        results.put((name, outcome))
+
+    threads = [threading.Thread(target=run, args=("native", native_fn),
+                                 daemon=True),
+               threading.Thread(target=run, args=("browser", browser_fn),
+                                 daemon=True)]
+    for t in threads:
+        t.start()
+    deadline = time.time() + timeout_s
+    seen = {}
+    while len(seen) < 2:
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            break
+        try:
+            name, outcome = results.get(timeout=remaining)
+        except Exception:
+            break
+        seen[name] = outcome
+        if outcome.get("ok") and outcome.get("bubbles"):
+            with claim:
+                if claimed["winner"] is None:
+                    claimed["winner"] = name
+            if claimed["winner"] == name:
+                # Drain the loser briefly for dedup bookkeeping only
+                # if it is already done; never wait on it.
+                loser_name = "browser" if name == "native" else "native"
+                loser = seen.get(loser_name)
+                return {"winner": name,
+                        "bubbles": outcome["bubbles"],
+                        "muse_ok": True,
+                        "native": seen.get("native"),
+                        "loser": loser,
+                        "error": None}
+    # No winner: surface whichever outcome exists (browser sorry
+    # bubble / relay-pending empty bubbles are handled by caller).
+    browser = seen.get("browser") or {}
+    return {"winner": None,
+            "bubbles": browser.get("bubbles"),
+            "muse_ok": bool(browser.get("muse_ok")),
+            "native": seen.get("native"),
+            "loser": None,
+            "error": browser.get("error")}
+
+
+
 INBOUND_REACTION = "👀"
 _MUSE_STATUS = {"ok": True, "error": None, "error_at": 0, "success_at": 0}
 _POLL_STATUS = {"ok": True, "at": 0, "pending": 0}
@@ -3249,65 +3323,100 @@ def process_text_turn(chat_id, prompt, message_id, batch_offset, prompts,
     turn_token = uuid.uuid4().hex[:12]
     native_path = False
     first_update_id = (batch_offsets[0] - 1) if batch_offsets else None
-    nat = _native_attempt(chat_id, prompt, voice_once, new_thread, chat,
-                          batch_offset, prompts, received_at, ack_at,
-                          first_update_id)
-    if nat.get("timings"):
-        _timing("native_stages", message_id, task_id=nat["task_id"],
-                **{k: v for k, v in nat["timings"].items()
-                   if isinstance(v, (int, float))})
-    if nat["action"] == "already":
-        # Redelivery of a turn whose native reply was already sent:
-        # advance offsets, send nothing (never duplicate).
-        log.info("native intake: %s already delivered; skipping resend",
-                 nat["task_id"])
-        _mark_offsets_done(
-            state, batch_offsets if batch_offsets is not None else range(
-                batch_offset - len(prompts) + 1, batch_offset + 1))
-        return
-    muse_ok = False
-    if nat["action"] == "native":
-        bubbles = nat["bubbles"]
-        muse_ok = True
-        native_path = True
-    else:
+
+    def _browser_turn():
         try:
             bubbles, completed = muse_turn_bubbles(
-                prompt,
-                new_thread=new_thread,
-                chat=chat,
-                state=state,
-                chat_id=chat_id,
-                turn_token=turn_token,
-            )
-            muse_ok = completed
+                prompt, new_thread=new_thread, chat=chat, state=state,
+                chat_id=chat_id, turn_token=turn_token)
+            return {"ok": bool(completed and bubbles),
+                    "bubbles": bubbles, "muse_ok": completed}
         except Exception as e:
             log.error("MUSE_MCP call failed: %s", e)
             if _relay_pending_turn_matches(state, chat_id, turn_token):
-                bubbles = []
-                log.info("Skipping sorry fallback: pending-turn marker with token %s matches; the real reply will arrive via the relay.", turn_token)
-            else:
-                bubbles = ["Sorry — I had trouble reaching Muse just now. Try again in a moment."]
-        if nat["published"] and nat["intake"] is not None and nat["task_id"]:
-            # First reply wins: one late check before the browser reply
-            # is sent; a landed native reply replaces it.
+                log.info("Skipping sorry fallback: pending-turn marker "
+                         "matches; real reply arrives via relay.")
+                return {"ok": False, "bubbles": [], "muse_ok": False}
+            return {"ok": False, "muse_ok": False, "error": str(e),
+                    "bubbles": ["Sorry \u2014 I had trouble reaching Muse "
+                                "just now. Try again in a moment."]}
+
+    def _native_turn():
+        nat = _native_attempt(chat_id, prompt, voice_once, new_thread,
+                              chat, batch_offset, prompts, received_at,
+                              ack_at, first_update_id)
+        if nat.get("timings"):
+            _timing("native_stages", message_id, task_id=nat["task_id"],
+                    **{k: v for k, v in nat["timings"].items()
+                       if isinstance(v, (int, float))})
+        return {"ok": nat["action"] == "native" and bool(nat["bubbles"]),
+                "bubbles": nat["bubbles"], "muse_ok": nat["action"] == "native",
+                "nat": nat}
+
+    race = (_native_race_enabled() and not voice_once
+            and not new_thread and chat is None)
+    muse_ok = False
+    bubbles = []
+    nat = {"action": "browser", "task_id": None, "intake": None,
+           "published": False, "timings": None}
+    if race:
+        outcome = _first_reply_wins(_native_turn, _browser_turn)
+        native_outcome = outcome.get("native") or {}
+        nat = native_outcome.get("nat") or nat
+        if nat["action"] == "already" and outcome["winner"] is None:
+            log.info("native intake: %s already delivered; skipping resend",
+                     nat["task_id"])
+            _mark_offsets_done(
+                state, batch_offsets if batch_offsets is not None else range(
+                    batch_offset - len(prompts) + 1, batch_offset + 1))
+            return
+        bubbles = outcome["bubbles"] or []
+        muse_ok = outcome["muse_ok"]
+        native_path = outcome["winner"] == "native"
+        if outcome["winner"] == "browser" and nat.get("published"):
+            # Native may still land; mark delivered so a redelivery
+            # dedups instead of sending a second reply.
             try:
-                late_reply = nat["intake"].check_late(nat["task_id"])
+                if nat["intake"] is not None and nat["task_id"]:
+                    nat["intake"].mark_delivered(nat["task_id"], "browser-race")
             except Exception:
-                log.exception("native intake: check_late failed for %s",
-                              nat["task_id"])
-                late_reply = None
-            if late_reply:
-                log.info("native intake: late native reply won (%s)",
-                         nat["task_id"])
-                bubbles = [late_reply]
-                muse_ok = True
-                native_path = True
+                log.exception("native race: mark_delivered failed")
+        _timing("race_result", message_id, winner=outcome["winner"] or "none")
+    else:
+        native_outcome = _native_turn()
+        nat = native_outcome["nat"]
+        if nat["action"] == "already":
+            log.info("native intake: %s already delivered; skipping resend",
+                     nat["task_id"])
+            _mark_offsets_done(
+                state, batch_offsets if batch_offsets is not None else range(
+                    batch_offset - len(prompts) + 1, batch_offset + 1))
+            return
+        if nat["action"] == "native":
+            bubbles = nat["bubbles"]
+            muse_ok = True
+            native_path = True
+        else:
+            browser_outcome = _browser_turn()
+            bubbles = browser_outcome["bubbles"]
+            muse_ok = browser_outcome["muse_ok"]
+            if nat["published"] and nat["intake"] is not None and nat["task_id"]:
                 try:
-                    nat["intake"].mark_delivered(nat["task_id"])
+                    late_reply = nat["intake"].check_late(nat["task_id"])
                 except Exception:
-                    log.exception("native intake: mark_delivered failed for %s",
+                    log.exception("native intake: check_late failed for %s",
                                   nat["task_id"])
+                    late_reply = None
+                if late_reply:
+                    log.info("native intake: late native reply won (%s)",
+                             nat["task_id"])
+                    bubbles = [late_reply]
+                    muse_ok = True
+                    native_path = True
+                    try:
+                        nat["intake"].mark_delivered(nat["task_id"])
+                    except Exception:
+                        log.exception("native intake: mark_delivered failed")
     try:
         delivered = send_muse_bubbles(chat_id, bubbles, message_id)
         if delivered:
