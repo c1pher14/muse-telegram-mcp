@@ -8,6 +8,7 @@ import os
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 os.environ.setdefault("OWNER_ID", "1")
 os.environ.setdefault("TELEGRAM_BOT_TOKEN", "dummy")
@@ -155,3 +156,27 @@ class TestRelayNormalizedDedup(unittest.TestCase):
         suppress = set(state["relay_suppress"])
         self.assertTrue(suppress & d._relay_digests("Hello"))
         self.assertTrue(suppress & d._relay_digests("Hello\n\nworld"))
+
+
+class TestNotifyAndRaceGate(unittest.TestCase):
+    def test_one_loud_chunk_and_reply_to(self):
+        calls = []
+        with patch.object(d, "tg_call", lambda m, p, timeout=0: calls.append(p)):
+            self.assertTrue(d.send_reply(7, "x" * 4500, reply_to_message_id=99))
+        self.assertEqual([c["disable_notification"] for c in calls], [False, True])
+        self.assertEqual(calls[0]["reply_parameters"]["message_id"], 99)
+        self.assertNotIn("reply_parameters", calls[1])
+
+    def test_bubbles_one_loud(self):
+        calls = []
+        with patch.object(d, "tg_call", lambda m, p, timeout=0: calls.append(p)):
+            d.send_muse_bubbles(7, ["a", "b"], message_id=5)
+        self.assertEqual([c["disable_notification"] for c in calls], [False, True])
+
+    def test_race_requires_duplicate_execution_ack(self):
+        with patch.dict(os.environ, {"NATIVE_RACE": "1"}, clear=False):
+            os.environ.pop("NATIVE_RACE_ALLOW_DUPLICATE_EXECUTION", None)
+            self.assertFalse(d._native_race_enabled())
+        with patch.dict(os.environ, {"NATIVE_RACE": "1",
+                "NATIVE_RACE_ALLOW_DUPLICATE_EXECUTION": "1"}):
+            self.assertTrue(d._native_race_enabled())

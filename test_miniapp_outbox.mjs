@@ -114,3 +114,26 @@ test('replace render captures scroll intent before wiping container', () => {
     'scroll intent must be captured before replaceChildren resets scrollTop')
   assert.ok(code.includes('else if (replace && replaceWasNearBottom) scrollToBottom()'))
 })
+
+test('stale cache paints within 24h and switch path does not await reconcile', () => {
+  const appPath = path.join(path.dirname(fileURLToPath(import.meta.url)),
+    'mcp', 'tg_miniapp', 'app.js')
+  const code = readFileSync(appPath, 'utf8')
+  assert.ok(code.includes('entry.stale = Date.now() - entry.updatedAt > THREAD_CACHE_TTL_MS'))
+  assert.ok(code.includes('if (Date.now() - entry.updatedAt > PERSIST_CACHE_TTL_MS)'))
+  const open = code.slice(code.indexOf('async function openThread'), code.indexOf('tryReattachStream().catch', code.indexOf('async function openThread')))
+  assert.ok(!open.includes('await persistLastThread()'))
+  assert.ok(!open.includes('await refreshThreadReplace'))
+  const init = code.slice(code.indexOf('async function init()'))
+  assert.ok(init.indexOf('paintCachedBoot()') < init.indexOf('loadBotNames().then'))
+})
+
+test('scroll intent captured before append mutations', () => {
+  const appPath = path.join(path.dirname(fileURLToPath(import.meta.url)),
+    'mcp', 'tg_miniapp', 'app.js')
+  const code = readFileSync(appPath, 'utf8')
+  assert.ok(code.includes('function shouldStickToBottom()'))
+  assert.ok(code.includes('const appendWasNearBottom = shouldStickToBottom()'))
+  assert.ok(code.includes('const stick = shouldStickToBottom()'))
+  assert.ok(!code.includes('if (isNearBottom()) scrollToBottom()'))
+})

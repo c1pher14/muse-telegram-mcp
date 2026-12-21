@@ -1192,7 +1192,12 @@ function getCachedThread(target) {
     }
   }
   if (!entry) return null;
-  if (Date.now() - entry.updatedAt > THREAD_CACHE_TTL_MS) {
+  // Stale-while-revalidate: the durable cache lives 24h, so a thread
+  // fetched >30min ago must still paint instantly and reconcile in the
+  // background. Deleting it here made every return after half an hour
+  // a full cold driver read. Only the 24h persist TTL evicts.
+  entry.stale = Date.now() - entry.updatedAt > THREAD_CACHE_TTL_MS;
+  if (Date.now() - entry.updatedAt > PERSIST_CACHE_TTL_MS) {
     delete threadCache[key];
     try { removePersistedThread(key); } catch (e) {}
     if (entry.threadUrl) {
@@ -1948,6 +1953,13 @@ function isNearBottom() {
   const m = $("messages");
   if (!m) return true;
   return m.scrollHeight - m.scrollTop - m.clientHeight <= 120;
+}
+
+// Capture BEFORE mutating the DOM: a tall appended message makes the
+// post-append distance-from-bottom exceed the near-bottom threshold,
+// defeating its own autoscroll and leaving the user halfway up it.
+function shouldStickToBottom() {
+  return pinToBottom || isNearBottom();
 }
 
 function scrollToBottom() {
@@ -2714,6 +2726,7 @@ function showTypingBubble() {
   if (typingBubbleEl) return typingBubbleEl;
   const msgs = $("messages");
   if (!msgs) return null;
+  const stick = shouldStickToBottom();
   const div = document.createElement("div");
   div.className = "msg assistant typing";
   div.dataset.msgRole = "assistant";
@@ -2727,8 +2740,7 @@ function showTypingBubble() {
   div.append(label, dots);
   msgs.append(div);
   typingBubbleEl = div;
-  // Round 2: never yank a user who scrolled up to read history.
-  if (isNearBottom()) scrollToBottom();
+  if (stick) scrollToBottom();
   return div;
 }
 
@@ -3545,6 +3557,7 @@ async function loadChat(offset, prepend, opts) {
   // near-bottom check after paint then reads the reset position, so
   // a user reading at the bottom landed halfway up the chat. Capture
   // intent BEFORE the wipe and restore after paint below.
+  const appendWasNearBottom = shouldStickToBottom();
   let replaceWasNearBottom = false;
   let replacePrevTop = 0;
   let replacePrevHeight = 0;
@@ -3630,7 +3643,7 @@ async function loadChat(offset, prepend, opts) {
         container.scrollTop = Math.max(0, replacePrevTop + deltaH);
       } catch (e) {}
     }
-    else if (isNearBottom()) scrollToBottom();
+    else if (appendWasNearBottom) scrollToBottom();
     freshOpen = false;
   }
   if (typeof data.threadUrl === "string" && data.threadUrl !== "") currentThreadUrl = data.threadUrl;
@@ -3928,16 +3941,14 @@ async function openThread(target, displayTitle) {
     // Round 2: chatOffset counts held messages, so Load older continues
     // exactly where the cache ends instead of re-fetching from offset 0.
     if (painted > 0) chatOffset = Math.max(chatOffset, painted);
-    await persistLastThread();
-    // r7: reconcile the cached paint against the server NOW (awaited, in
-    // parallel with init()'s list load) instead of a delta append: a
-    // replace refresh drops messages/threads the server no longer has.
-    // lastReplaceRefreshOk records the outcome for init()'s validation.
-    try {
-      lastReplaceRefreshOk = await refreshThreadReplace(target);
-    } catch (e) {
-      lastReplaceRefreshOk = false;
-    }
+    // Switch path must not wait on CloudStorage or a full driver read:
+    // cached paint is already on screen. Persist + reconcile run in
+    // the background; generation guards in loadChat drop stale results
+    // if the user switches again first.
+    persistLastThread().catch(function () {});
+    refreshThreadReplace(target).then(function (ok) {
+      lastReplaceRefreshOk = ok;
+    }).catch(function () { lastReplaceRefreshOk = false; });
     // Typing-bubble fix round 2: if a reply is already generating in this
     // thread (e.g. sent from Telegram), show the typing bubble on open
     // instead of leaving the user staring at stale history.
@@ -3990,6 +4001,7 @@ function createStreamingBubble() {
   // content chunk arrives (handleSseEvent), never at stream start — so
   // hideTypingBubble() here is correctly timed, and no empty bubble can
   // ever sit on screen while the reply is still being generated.
+  const stick = shouldStickToBottom();
   hideTypingBubble();
   const msgs = $("messages");
   const div = document.createElement("div");
@@ -4009,13 +4021,13 @@ function createStreamingBubble() {
   streamBubbleEl = div;
   streamTextEl = text;
   streamTextNode = node;
-  // Round 2: never yank a user who scrolled up to read history.
-  if (isNearBottom()) scrollToBottom();
+  if (stick) scrollToBottom();
 }
 
 function appendErrorBubble(text) {
   const msgs = $("messages");
   if (!msgs) return;
+  const stick = shouldStickToBottom();
   const div = document.createElement("div");
   div.className = "msg assistant";
   const label = document.createElement("div");
@@ -4028,8 +4040,7 @@ function appendErrorBubble(text) {
   div.append(label, t);
   msgs.append(div);
   attachMessageGestures(div);
-  // Round 2: never yank a user who scrolled up to read history.
-  if (isNearBottom()) scrollToBottom();
+  if (stick) scrollToBottom();
 }
 
 function finishStreaming() {
@@ -4196,6 +4207,7 @@ function handleSseEvent(ev) {
     return;
   }
   if (ev.kind === "content") {
+    const stick = shouldStickToBottom();
     if (typeof ev.content === "string" && ev.content !== "") {
       // Typing-bubble fix round 2: the streaming bubble is created lazily
       // on the first real chunk — before this, the typing bubble is the
@@ -4204,7 +4216,7 @@ function handleSseEvent(ev) {
       if (!streamBubbleEl) createStreamingBubble();
       if (streamTextNode) streamTextNode.nodeValue += ev.content;
     }
-    if (isNearBottom()) scrollToBottom();
+    if (stick) scrollToBottom();
   }
 }
 
@@ -5686,7 +5698,6 @@ async function init() {
   if (!document) return;
   bindEvents();
   updateVoiceButton();
-  try { await loadBotNames(); } catch (e) {}
   const params = new URLSearchParams(location.search);
   bot = params.get("bot");
   // r7: instant paint from the durable cache, synchronously, before any
@@ -5695,6 +5706,13 @@ async function init() {
   // refresh below reconciles it against fresh data.
   let bootTarget = null;
   try { bootTarget = paintCachedBoot(); } catch (e) { bootTarget = null; }
+  // Bot display names are cosmetic; never delay first paint or auth.
+  loadBotNames().then(function () {
+    try {
+      const el = $("bot-name");
+      if (el && bot) el.textContent = BOT_NAMES[bot] || bot;
+    } catch (e) {}
+  }).catch(function () {});
   // r7: telegram-web-app.js now loads async — wait for it briefly instead
   // of failing instantly when it has not arrived yet.
   let tg = window.Telegram && window.Telegram.WebApp;

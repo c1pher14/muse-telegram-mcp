@@ -330,8 +330,17 @@ def _native_attempt(chat_id, prompt, voice_once, new_thread, chat,
 
 
 def _native_race_enabled():
-    return os.environ.get("NATIVE_RACE", "").strip().lower() in (
+    # Racing dedups the visible reply, NOT execution: both turns run
+    # with the same tools and can both act (send/order/message). It is
+    # therefore gated on an explicit duplicate-execution acknowledgement
+    # in addition to NATIVE_RACE, for canary/sandbox use only until the
+    # A2A server offers atomic cancel-before-claim.
+    race = os.environ.get("NATIVE_RACE", "").strip().lower() in (
         "1", "true", "yes", "on")
+    ack = os.environ.get(
+        "NATIVE_RACE_ALLOW_DUPLICATE_EXECUTION", "").strip().lower() in (
+        "1", "true", "yes", "on")
+    return race and ack
 
 
 def _first_reply_wins(native_fn, browser_fn, timeout_s=180.0):
@@ -1997,17 +2006,26 @@ def write_status(state):
         log.warning("write_status failed: %s", e)
 
 
-def send_reply(chat_id, text, reply_markup=None):
+def send_reply(chat_id, text, reply_markup=None, notify=True,
+               reply_to_message_id=None):
     """Send a (possibly long) reply, chunked at 4000 chars.
     Returns True only if every chunk was sent. Callers that need to know
     whether the user actually got the reply must check this -- a failed
     send used to be silently swallowed here."""
     for i in range(0, len(text), 4000):
         chunk = text[i : i + 4000]
+        # One loud ping per turn: only the first chunk may notify;
+        # continuation chunks are silent so a long reply cannot train
+        # the owner to mute the bot. Reply-to on the first chunk also
+        # breaks through muted-group smart notifications.
         payload = {"chat_id": chat_id, "text": chunk,
-                   "disable_notification": False}
+                   "disable_notification": not (notify and i == 0)}
         if i == 0 and reply_markup is not None:
             payload["reply_markup"] = reply_markup
+        if i == 0 and reply_to_message_id is not None:
+            payload["reply_parameters"] = {
+                "message_id": reply_to_message_id,
+                "allow_sending_without_reply": True}
         try:
             tg_call("sendMessage", payload, timeout=30)
         except Exception as e:
@@ -2070,8 +2088,7 @@ def react_to_inbound(chat_id, message_id):
 
 def send_muse_reply(chat_id, reply, message_id=None):
     """Send Muse's reply; the inbound reaction is handled before the turn."""
-    del message_id
-    send_reply(chat_id, reply)
+    send_reply(chat_id, reply, reply_to_message_id=message_id)
     return reply
 
 
@@ -2082,12 +2099,12 @@ def send_muse_bubbles(chat_id, bubbles, message_id=None):
     bubbles are dropped before sending, so the returned list may be shorter
     than the input list.
     """
-    del message_id
     texts = [str(b or "").strip() for b in (bubbles or []) if str(b or "").strip()]
     sent = []
     sent_indexes = set()
     for i, text in enumerate(texts):
-        if send_reply(chat_id, text):
+        if send_reply(chat_id, text, notify=(i == 0),
+                      reply_to_message_id=message_id if i == 0 else None):
             sent.append(text)
             sent_indexes.add(i)
     if len(sent) != len(texts):
@@ -2123,13 +2140,14 @@ def _curl_telegram(url, form_args):
             pass
 
 
-def send_voice(chat_id, ogg_path):
+def send_voice(chat_id, ogg_path, notify=True):
     """Send an OGG Opus file as a Telegram voice message (sendVoice)."""
     result = _curl_telegram(
         f"{TG_API}/sendVoice",
         [
             "-F", f"chat_id={chat_id}",
             "-F", f"voice=@{ogg_path};type=audio/ogg",
+            "-F", "disable_notification=%s" % ("false" if notify else "true"),
         ],
     )
     if result.returncode != 0:
@@ -2143,11 +2161,12 @@ def send_voice(chat_id, ogg_path):
     return d
 
 
-def send_photo(chat_id, photo_path, caption=None):
+def send_photo(chat_id, photo_path, caption=None, notify=True):
     """Send a local image file as a Telegram photo (sendPhoto)."""
     form_args = [
         "-F", f"chat_id={chat_id}",
         "-F", f"photo=@{photo_path}",
+        "-F", "disable_notification=%s" % ("false" if notify else "true"),
     ]
     if caption:
         form_args += ["-F", f"caption={caption}"]
@@ -2171,7 +2190,7 @@ MAX_DOCUMENT_BYTES = 50 * 1024 * 1024
 _IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
 
 
-def send_document(chat_id, file_path, filename=None, caption=None):
+def send_document(chat_id, file_path, filename=None, caption=None, notify=True):
     """Send a local file as a Telegram document (sendDocument).
 
     filename is the name Telegram shows; it defaults to the file's
@@ -2193,6 +2212,7 @@ def send_document(chat_id, file_path, filename=None, caption=None):
     form_args = [
         "-F", f"chat_id={chat_id}",
         "-F", f"document=@{file_path};filename={name}",
+        "-F", "disable_notification=%s" % ("false" if notify else "true"),
     ]
     if caption:
         form_args += ["-F", f"caption={caption}"]
@@ -2358,10 +2378,10 @@ def maybe_send_new_media(chat_id, state, chat_target=_MEDIA_NO_TARGET):
                     ext = os.path.splitext(name)[1].lower()
                     try:
                         if mime.startswith("image/") or ext in _IMAGE_EXTS:
-                            send_photo(chat_id, fpath)
+                            send_photo(chat_id, fpath, notify=False)
                             log.info("Sent new image from Muse as photo: %s", name)
                         else:
-                            send_document(chat_id, fpath, filename=name)
+                            send_document(chat_id, fpath, filename=name, notify=False)
                             log.info("Sent new file from Muse as document: %s (%d bytes)", name, entry.get("bytes", 0))
                     except Exception as e:
                         log.error("Could not send new file %s: %s", name, e)
@@ -2495,7 +2515,7 @@ def maybe_send_voice(chat_id, reply, state, voice_once=False):
         except Exception:
             pass
         ogg = speak_text(reply, voice_name)
-        send_voice(chat_id, ogg)
+        send_voice(chat_id, ogg, notify=False)
         log.info("Voice message sent in chat %s (%s)", chat_id, voice_name)
     except Exception as e:
         log.error("Voice reply failed (text reply already sent): %s", e)
@@ -3909,7 +3929,7 @@ def main():
                         if len(prompts) == 1
                         else f"Got it. I’m bundling {len(prompts)} queued messages into one turn."
                     )
-                    send_reply(chat_id, ack)
+                    send_reply(chat_id, ack, notify=False)
                     ack_at = time.time()
                     _timing("telegram_recv", message_id, at=received_at)
                     _timing("daemon_ack", message_id, at=ack_at,

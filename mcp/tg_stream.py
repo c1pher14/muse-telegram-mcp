@@ -462,18 +462,22 @@ def _notify_reply_ready(stream):
             "0", "false", "no", "off"):
         return False
     with stream["lock"]:
-        if stream.get("notified"):
+        if stream.get("notified") or stream.get("notify_inflight"):
             return False
-        stream["notified"] = True
+        stream["notify_inflight"] = True
         bot = stream.get("bot")
         user_id = stream.get("user_id") or ALLOWED_USER_ID
+        failed = bool(stream.get("error"))
     try:
         token = _read_bot_token(bot)
         if not token or not user_id:
+            with stream["lock"]:
+                stream["notify_inflight"] = False
             return False
         payload = json.dumps({
             "chat_id": user_id,
-            "text": "Reply ready in the Mini App.",
+            "text": ("Reply failed in the Mini App." if failed
+                     else "Reply ready in the Mini App."),
             "disable_notification": False,
         }).encode("utf-8")
         req = urllib.request.Request(
@@ -482,8 +486,20 @@ def _notify_reply_ready(stream):
             headers={"content-type": "application/json"},
             method="POST")
         with urllib.request.urlopen(req, timeout=10) as resp:
-            return resp.status == 200
+            body = resp.read().decode("utf-8", "replace")
+            ok = resp.status == 200
+            try:
+                ok = ok and json.loads(body).get("ok") is True
+            except Exception:
+                ok = False
+        with stream["lock"]:
+            stream["notify_inflight"] = False
+            if ok:
+                stream["notified"] = True
+        return ok
     except Exception:
+        with stream["lock"]:
+            stream["notify_inflight"] = False
         LOGGER.warning("reply-ready notify failed bot=%s", bot)
         return False
 
@@ -499,7 +515,7 @@ def _finish_stream(stream, error=None):
         stream["done"] = True
         if stream["finished_at"] is None:
             stream["finished_at"] = time.time()
-    if first_finish and not error and not stream.get("error"):
+    if first_finish:
         threading.Thread(target=_notify_reply_ready, args=(stream,),
                          daemon=True).start()
 
