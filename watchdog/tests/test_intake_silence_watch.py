@@ -43,8 +43,8 @@ class TestDaemonCheck(unittest.TestCase):
         w.subprocess.run = self.orig_run
 
     def _write(self, **kw):
-        d = {"last_poll_at": self.now - 20, "last_poll_ok": True,
-             "pending_updates": 0}
+        d = {"ts": self.now, "last_poll_at": self.now - 20,
+             "last_poll_ok": True, "pending_updates": 0}
         d.update(kw)
         json.dump(d, open(self.status, "w"))
 
@@ -57,21 +57,64 @@ class TestDaemonCheck(unittest.TestCase):
         reasons = w.check_daemon("testbot", self.now)
         self.assertTrue(any("400s old" in r for r in reasons), reasons)
 
-    def test_poll_ok_false_flagged(self):
-        self._write(last_poll_ok=False)
+    def test_unset_poll_fresh_status_clean(self):
+        # Daemon just (re)started: last_poll_at=0 until first poll.
+        # Must not report the raw epoch as the age (2026-12-15 bug).
+        self._write(last_poll_at=0)
+        self.assertEqual(w.check_daemon("testbot", self.now), [])
+
+    def test_unset_poll_stale_status_flagged_with_real_age(self):
+        self._write(last_poll_at=0, ts=self.now - 400)
         reasons = w.check_daemon("testbot", self.now)
+        self.assertTrue(any("not polled yet" in r and "400s" in r
+                            for r in reasons), reasons)
+
+    def test_poll_ok_false_first_seen_watches_no_alert(self):
+        # One failed getUpdates retries in 5s; a single sample
+        # catching last_poll_ok false is a blip, not silence.
+        self._write(last_poll_ok=False)
+        entry = {}
+        self.assertEqual(w.check_daemon("testbot", self.now, entry), [])
+        self.assertIn("daemon_poll_not_ok_since", entry)
+
+    def test_poll_ok_false_sustained_flagged(self):
+        self._write(last_poll_ok=False)
+        entry = {"daemon_poll_not_ok_since": self.now - 601}
+        reasons = w.check_daemon("testbot", self.now, entry)
         self.assertTrue(any("last_poll_ok" in r for r in reasons), reasons)
 
-    def test_pending_flagged(self):
-        self._write(pending_updates=3)
-        reasons = w.check_daemon("testbot", self.now)
-        self.assertTrue(any("pending_updates=3" in r for r in reasons), reasons)
+    def test_poll_ok_false_clears_when_ok_again(self):
+        self._write(last_poll_ok=True)
+        entry = {"daemon_poll_not_ok_since": self.now - 601}
+        self.assertEqual(w.check_daemon("testbot", self.now, entry), [])
+        self.assertNotIn("daemon_poll_not_ok_since", entry)
 
-    def test_inactive_flagged(self):
+    def test_pending_alone_not_flagged(self):
+        # pending_updates is the size of the last getUpdates batch,
+        # set before inline processing - a fresh poll with pending>0
+        # is a message being handled, not silence.
+        self._write(pending_updates=3)
+        self.assertEqual(w.check_daemon("testbot", self.now, {}), [])
+
+    def test_inactive_fresh_poll_restart_transient_clean(self):
         w.subprocess.run = lambda *a, **k: FakeProc(3)
         self._write()
-        reasons = w.check_daemon("testbot", self.now)
+        self.assertEqual(w.check_daemon("testbot", self.now, {}), [])
+
+    def test_inactive_stale_poll_flagged(self):
+        w.subprocess.run = lambda *a, **k: FakeProc(3)
+        self._write(last_poll_at=self.now - 400)
+        reasons = w.check_daemon("testbot", self.now, {})
         self.assertTrue(any("not active" in r for r in reasons), reasons)
+
+    def test_watchdog_disabled_skips_check(self):
+        flag = os.path.join(self.tmp, "watchdog.disabled")
+        open(flag, "w").close()
+        w.subprocess.run = lambda *a, **k: FakeProc(3)
+        self._write(last_poll_at=self.now - 400, last_poll_ok=False)
+        entry = {"daemon_poll_not_ok_since": self.now - 601}
+        self.assertEqual(w.check_daemon("testbot", self.now, entry), [])
+        self.assertNotIn("daemon_poll_not_ok_since", entry)
 
     def test_missing_file_flagged(self):
         w.DAEMONS = {"testbot": ("telegram-daemon@testbot",
@@ -106,6 +149,14 @@ class TestFallbackMarker(unittest.TestCase):
         self.assertIn("NATS connect fail", reason)
         self.assertTrue(watching)
 
+    def test_unset_first_seen_uses_mtime_no_epoch_age(self):
+        p = os.path.join(self.tmp, "testbot-nats-fallback.json")
+        with open(p, "w") as fh:
+            json.dump({"first_seen": 0, "count": 1, "error": "boom"}, fh)
+        reason, watching = w.check_fallback_marker("testbot", self.now)
+        self.assertIsNone(reason)
+        self.assertTrue(watching)
+
     def test_absent_clean(self):
         reason, watching = w.check_fallback_marker("testbot", self.now)
         self.assertIsNone(reason)
@@ -113,10 +164,28 @@ class TestFallbackMarker(unittest.TestCase):
 
 
 class TestDryRunAlert(unittest.TestCase):
-    def test_dry_run_sends_nothing(self):
-        self.assertTrue(
-            w.send_alert("example-bot", "telegram-daemon-silence", "test reason",
-                         dry_run=True))
+    def _dry_run_recipients(self, signal):
+        lines = []
+        orig_log = w.log
+        w.log = lambda *a: lines.append(" ".join(str(x) for x in a))
+        try:
+            self.assertTrue(
+                w.send_alert("example-bot", signal, "test reason",
+                             dry_run=True))
+        finally:
+            w.log = orig_log
+        return lines
+
+    def test_daemon_alert_overseer_only_no_self_alert(self):
+        # The daemon unit lives on the server, not the bot runtime;
+        # self-alerting the bot only starts an obsolete-check loop.
+        lines = self._dry_run_recipients("telegram-daemon-silence")
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("would alert %s" % w.OVERSEER_ID, lines[0])
+
+    def test_intake_alert_still_alerts_bot_itself(self):
+        lines = self._dry_run_recipients("nats-intake-silence")
+        self.assertEqual(len(lines), 2, lines)
 
 
 if __name__ == "__main__":

@@ -279,6 +279,36 @@ class Fix5InstrumentationAndRollout(unittest.TestCase):
             self.assertEqual(r[0]["action"], "disabled")
 
 
+class AuthRestartLoop(unittest.TestCase):
+    def auth_sample(self):
+        return sample(status={"muse_ok": False, "shim_ok": False},
+                      shim={"loggedIn": False, "composerReady": False,
+                            "authState": "auth_failed"})
+
+    def test_auth_failed_flags(self):
+        c = w.classify(self.auth_sample(), NOW, CFG)
+        self.assertTrue(c["auth_failed"], c)
+        self.assertFalse(c["auth_ok"], c)
+        c2 = w.classify(sample(), NOW, CFG)
+        self.assertTrue(c2["auth_ok"], c2)
+        self.assertFalse(c2["auth_failed"], c2)
+        # idle-down proves nothing about auth
+        c3 = w.classify(idle_sample(), NOW, CFG)
+        self.assertFalse(c3["auth_ok"], c3)
+        self.assertFalse(c3["auth_failed"], c3)
+
+    def test_first_auth_restart_allowed_then_escalate_not_loop(self):
+        c = w.classify(self.auth_sample(), NOW, CFG)
+        d = w.decide({"consecutive_failures": 1, "auth_restarts": 0}, c, NOW, CFG)
+        self.assertEqual(d["action"], "restart", d)
+        d = w.decide({"consecutive_failures": 1, "auth_restarts": 1}, c, NOW, CFG)
+        self.assertEqual(d["action"], "escalate", d)
+        self.assertEqual(d["reason"], "auth_failed_needs_relogin", d)
+        d = w.decide({"consecutive_failures": 5, "auth_restarts": 1,
+                      "escalated": True}, c, NOW, CFG)
+        self.assertEqual(d["action"], "none", d)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

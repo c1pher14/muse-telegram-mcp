@@ -317,6 +317,14 @@ export function attributeDelta(all, since, sentDigests) {
   return { messages, origins }
 }
 
+/** A crashed renderer ("Target crashed") is as dead as a closed target:
+ *  page.isClosed() stays false, so without this the driver serves the
+ *  dead page forever and every read 500s until a human restarts the
+ *  shim (2026-12-16 idle-close wedge). */
+export function isTargetDeadError(e) {
+  return /Target crashed|Target page, context or browser has been closed/i.test(e?.message || String(e || ''))
+}
+
 class MuseDriver {
   constructor() {
     this.ctx = null
@@ -327,6 +335,7 @@ class MuseDriver {
     this._readQueue = Promise.resolve()
     this._pending = null // {before, t0} of the most recent send(), consumed by waitForReply()
     this._lastDeltaCount = 0 // assistant-message count at the last read; readDelta() returns what came after
+    this._pageCrashed = false // set by the page 'crash' event; a crashed target is not closed, so isRunning must check it
     this._sentPromptDigests = new Set() // sha256 digests of prompts sent via _send (shim-origin); a user message whose digest is NOT here was typed in the browser
   }
 
@@ -352,7 +361,7 @@ class MuseDriver {
   }
 
   isRunning() {
-    return !!(this.ctx && this.page && !this.page.isClosed())
+    return !!(this.ctx && this.page && !this._pageCrashed && !this.page.isClosed())
   }
 
   async launch() {
@@ -419,6 +428,8 @@ class MuseDriver {
     })
     const pages = this.ctx.pages()
     this.page = pages.find((p) => p.url().includes('muse.ai')) || pages[0] || (await this.ctx.newPage())
+    this._pageCrashed = false
+    this.page.on('crash', () => { this._pageCrashed = true })
     this.page.setDefaultTimeout(LAUNCH_TIMEOUT)
     await this.gotoApp()
     return this.page
@@ -433,8 +444,23 @@ class MuseDriver {
   }
 
   async requirePage() {
+    if (this._pageCrashed) {
+      // Renderer crashed (often right after an idle-close re-warm):
+      // recycle the whole browser against the same persistent profile
+      // instead of handing back the dead page. Session survives in
+      // the profile; no re-auth.
+      await this.close().catch(() => {})
+      this._pageCrashed = false
+    }
     if (!this.isRunning()) await this.launch()
     return this.page
+  }
+
+  /** Mark the current page dead after a Target-crashed/closed error so
+   *  the next requirePage() relaunches instead of reusing it. */
+  _markTargetDead(e) {
+    if (isTargetDeadError(e)) this._pageCrashed = true
+    return this._pageCrashed
   }
 
   /** Cookie-based auth probe performed from inside the page origin. */
@@ -1161,6 +1187,22 @@ class MuseDriver {
   }
 
   async _readDelta() {
+    try {
+      return await this._readDeltaOnce()
+    } catch (e) {
+      if (!isTargetDeadError(e)) throw e
+      this._markTargetDead(e)
+      const since = this._lastDeltaCount
+      const r = await this._readDeltaOnce() // requirePage relaunches the crashed browser
+      // close() during relaunch zeroed the baseline; if the retry read
+      // from 0 it re-returned old messages — the daemon drops stale
+      // batches, but keep the baseline monotonic here regardless.
+      if (since > 0 && this._lastDeltaCount < since) this._lastDeltaCount = since
+      return r
+    }
+  }
+
+  async _readDeltaOnce() {
     const p = await this.requirePage()
     const since = this._lastDeltaCount || 0
     // Same cold-render hazard as _send's baseline: on a cold browser
@@ -2027,7 +2069,8 @@ class MuseDriver {
       // mid-read (it does not know the shim is using it), so evaluateAll
       // throws "Target page, context or browser has been closed". Re-warm
       // once and re-read; any other error, or a second failure, propagates.
-      if (!/Target page, context or browser has been closed/i.test(e?.message)) throw e
+      if (!isTargetDeadError(e)) throw e
+      this._markTargetDead(e)
       p = await this.requirePage()
       await this.gotoApp()
       chats = await this._readThreadRows(p)
@@ -2669,6 +2712,7 @@ class MuseDriver {
       this.ctx = null
       this.page = null
     }
+    this._pageCrashed = false
     this._resetTurnState()
     return { ok: true }
   }

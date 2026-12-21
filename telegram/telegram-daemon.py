@@ -1529,7 +1529,7 @@ def relay_muse_deltas(state):
     # singletons while state was idle-down). The health check is the
     # live signal; the state flag is only a stale proxy.
     try:
-        _h = muse_health(timeout=5)
+        _h = muse_health(timeout=15)  # auth-failed /health re-probe exceeds 5s
         _browser_running = bool(_h.get("browserRunning"))
     except Exception:
         _browser_running = False

@@ -70,6 +70,7 @@ PENDING_STALE_SECONDS = 15 * 60
 NUM_PENDING_STALE_SECONDS = 10 * 60
 FALLBACK_STALE_SECONDS = 10 * 60
 DAEMON_POLL_STALE_SECONDS = 5 * 60
+DAEMON_POLL_NOT_OK_STALE_SECONDS = 10 * 60
 ALERT_COOLDOWN_SECONDS = 60 * 60
 CLIENT = os.environ.get("A2A_CLIENT")  # required; no default
 KEY_FILE = os.environ.get("A2A_KEY_FILE")  # required; no default
@@ -118,17 +119,36 @@ def send_alert(bot, signal, reason, dry_run):
     if not dry_run and not (CLIENT and KEY_FILE and SECRET_FILE and A2A_URL):
         log("A2A client/key/secret/url not configured; cannot send alert")
         return False
-    tasks = [
-        (OVERSEER_ID, f"{signal}-{bot}",
-         f"[intake-silence-watch, automated] Overseer - the watcher "
-         f"thinks {bot}'s intake has gone silent: {reason}. Please check "
-         f"it and reply here when it is fixed or if this alert is wrong."),
-        (bot, f"{signal}-{bot}-self",
-         f"[intake-silence-watch, automated] {bot} - the watcher "
-         f"thinks YOUR intake has gone silent: {reason}. Please check it "
-         f"from your side and reply here when it is fixed or if this "
-         f"alert is wrong."),
-    ]
+    if signal == "telegram-daemon-silence":
+        # Server infrastructure, the overseer's lane: the daemon is a
+        # systemd unit on the server, not on the bot's own runtime
+        # and not its A2A intake. Self-alerting the bot only wakes it
+        # to report (correctly) that no such unit exists on its
+        # runtime and to call the check obsolete, while the real
+        # server unit still needs watching. Overseer only.
+        svc = DAEMONS.get(bot, ("telegram-daemon@%s" % bot,))[0]
+        tasks = [
+            (OVERSEER_ID, f"{signal}-{bot}",
+             f"[intake-silence-watch, automated] Overseer - the "
+             f"server-side Telegram daemon for {bot} (systemd unit "
+             f"{svc}) looks silent: {reason}. This is the Telegram "
+             f"bridge unit, not {bot}'s A2A intake and not a unit on "
+             f"{bot}'s own runtime; no self-alert was sent to {bot}. "
+             f"Please check it on the server and reply here when it "
+             f"is fixed or if this alert is wrong."),
+        ]
+    else:
+        tasks = [
+            (OVERSEER_ID, f"{signal}-{bot}",
+             f"[intake-silence-watch, automated] Overseer - the watcher "
+             f"thinks {bot}'s intake has gone silent: {reason}. Please check "
+             f"it and reply here when it is fixed or if this alert is wrong."),
+            (bot, f"{signal}-{bot}-self",
+             f"[intake-silence-watch, automated] {bot} - the watcher "
+             f"thinks YOUR intake has gone silent: {reason}. Please check it "
+             f"from your side and reply here when it is fixed or if this "
+             f"alert is wrong."),
+        ]
     ok_all = True
     for to, task_id, question in tasks:
         if dry_run:
@@ -154,10 +174,62 @@ def send_alert(bot, signal, reason, dry_run):
     return ok_all
 
 
-def check_daemon(bot, now):
-    """Telegram-daemon silence for one bot. Returns a list of reasons."""
+def _positive_epoch(value):
+    """Epoch seconds from a status/marker field, or None if unset.
+
+    Daemons write last_poll_at=0 until their first poll completes
+    (e.g. right after a restart, while the browser baseline runs).
+    0/missing means "not yet", never "polled at the epoch" - treating
+    it as a timestamp makes the age the raw current epoch and fires
+    a false silence alert for every bot on every fleet restart
+    (2026-12-15 22:43 UTC, all five daemons).
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if value > 0 else None
+
+
+def _service_start_epoch(svc):
+    """systemd ActiveEnterTimestamp for svc as epoch seconds, or None."""
+    try:
+        proc = subprocess.run(
+            ["systemctl", "show", svc, "-p", "ActiveEnterTimestamp",
+             "--value"], capture_output=True, text=True, timeout=10)
+        text = (getattr(proc, "stdout", "") or "").strip()
+        if not text or text in ("n/a", "0"):
+            return None
+        from datetime import datetime, timezone
+        return datetime.strptime(
+            text, "%a %Y-%m-%d %H:%M:%S %Z").replace(
+                tzinfo=timezone.utc).timestamp()
+    except Exception:
+        return None
+
+
+def check_daemon(bot, now, entry=None):
+    """Telegram-daemon silence for one bot. Returns a list of reasons.
+
+    entry is the bot's persisted watcher state dict; transient
+    signals (last_poll_ok false) are tracked there so only sustained
+    failures alert. Callers must pass the real entry - a throwaway
+    dict re-arms the first-seen timer on every cycle.
+    """
+    if entry is None:
+        entry = {}
     svc, status_path = DAEMONS[bot]
+    # Staged relogin / maintenance: a watchdog.disabled flag beside
+    # status.json means the daemon is down on purpose (headed
+    # browser picker open for a human login). Alerting here wakes an
+    # auto-repair worker that removes the flag and restarts the
+    # staged units, sabotaging the relogin.
+    flag = os.path.join(os.path.dirname(status_path), "watchdog.disabled")
+    if os.path.exists(flag):
+        log(f"{bot}: watchdog.disabled present ({flag}) - "
+            f"staged/maintenance, skipping daemon-silence alert")
+        entry.pop("daemon_poll_not_ok_since", None)
+        return []
     reasons = []
+    poll_age = None
     try:
         with open(status_path) as fh:
             status = json.load(fh)
@@ -165,18 +237,60 @@ def check_daemon(bot, now):
         reasons.append(f"daemon status file {status_path} unreadable: {exc}")
         status = {}
     if status:
-        last_poll = status.get("last_poll_at") or 0
-        age = now - last_poll
-        if age > DAEMON_POLL_STALE_SECONDS:
-            reasons.append(
-                f"telegram daemon last_poll_at is {int(age)}s old "
-                f"(>{DAEMON_POLL_STALE_SECONDS // 60} min; polls every 30s)")
+        last_poll = _positive_epoch(status.get("last_poll_at"))
+        if last_poll is not None:
+            age = now - last_poll
+            poll_age = age
+            if age > DAEMON_POLL_STALE_SECONDS:
+                reasons.append(
+                    f"telegram daemon last_poll_at is {int(age)}s old "
+                    f"(>{DAEMON_POLL_STALE_SECONDS // 60} min; "
+                    f"polls every 30s)")
+        else:
+            # No poll yet since (re)start. Only alert once the daemon
+            # has had the full stale window to make its first poll,
+            # measured from service start (status ts / file mtime as
+            # fallback) - never from epoch 0.
+            since = _service_start_epoch(svc)
+            if since is None:
+                since = _positive_epoch(status.get("ts"))
+            if since is None:
+                try:
+                    since = os.path.getmtime(status_path)
+                except Exception:
+                    since = None
+            if since is not None and now - since > DAEMON_POLL_STALE_SECONDS:
+                reasons.append(
+                    f"telegram daemon has not polled yet "
+                    f"(last_poll_at unset) {int(now - since)}s after "
+                    f"start (>{DAEMON_POLL_STALE_SECONDS // 60} min; "
+                    f"polls every 30s)")
         if status.get("last_poll_ok") is False:
-            reasons.append("telegram daemon last_poll_ok is false")
-        pending = status.get("pending_updates")
-        if isinstance(pending, int) and pending > 0:
-            reasons.append(
-                f"telegram daemon reports pending_updates={pending}")
+            # Sustained-only (2026-12-17): one failed
+            # getUpdates (e.g. connection reset) flips this false and
+            # the daemon retries in 5s, so a single 5-min sample
+            # catching it is a blip, not silence. Repeated failures
+            # keep refreshing last_poll_at, so poll age alone cannot
+            # catch a real getUpdates outage - require the false to
+            # persist across samples for the full stale window.
+            first = _positive_epoch(entry.get("daemon_poll_not_ok_since"))
+            if first is None:
+                entry["daemon_poll_not_ok_since"] = now
+                log(f"{bot}: last_poll_ok false (first seen, watching)")
+            elif now - first > DAEMON_POLL_NOT_OK_STALE_SECONDS:
+                reasons.append(
+                    f"telegram daemon last_poll_ok has been false for "
+                    f"{int(now - first)}s "
+                    f"(>{DAEMON_POLL_NOT_OK_STALE_SECONDS // 60} min; "
+                    f"getUpdates keeps failing)")
+        else:
+            entry.pop("daemon_poll_not_ok_since", None)
+        # pending_updates is NOT a silence signal (2026-12-17
+        # false alert): the daemon sets it to the size of the last
+        # getUpdates batch before processing it inline, so pending>0
+        # with a fresh poll just means a message arrived and is
+        # being handled. A batch that truly wedges stops polling,
+        # which the last_poll_at age check above already catches.
     try:
         proc = subprocess.run(
             ["systemctl", "is-active", "--quiet", svc], timeout=10)
@@ -185,7 +299,17 @@ def check_daemon(bot, now):
         active = False
         reasons.append(f"systemctl is-active {svc} failed: {exc}")
     if not active:
-        reasons.append(f"service {svc} is not active")
+        # Restart race: another watchdog can restart a daemon in the
+        # same second this 5-min watcher samples is-active, so a
+        # momentary inactive with a fresh poll is a restart in
+        # flight, not silence. A daemon that stays down stops
+        # polling, so by the next cycle the poll is stale and the
+        # alert fires then.
+        if poll_age is not None and poll_age <= DAEMON_POLL_STALE_SECONDS:
+            log(f"{bot}: {svc} not active but last poll "
+                f"{int(poll_age)}s ago - restart transient, not alerting")
+        else:
+            reasons.append(f"service {svc} is not active")
     return reasons
 
 
@@ -199,7 +323,14 @@ def check_fallback_marker(bot, now):
         return None, False
     if not isinstance(marker, dict):
         return None, False
-    first_seen = marker.get("first_seen") or 0
+    first_seen = _positive_epoch(marker.get("first_seen"))
+    if first_seen is None:
+        # Same unset-epoch guard as last_poll_at: fall back to the
+        # marker file's mtime instead of reporting the raw epoch.
+        try:
+            first_seen = os.path.getmtime(path)
+        except Exception:
+            return None, True
     age = now - first_seen
     count = marker.get("count", 1)
     err = (marker.get("error") or "nats-fetch-failed")[:200]
@@ -311,11 +442,12 @@ async def main():
                      [fb_reason] if fb_reason else [])
 
         # ---- Telegram daemon silence (P1, 2026-12-01) ----
-        daemon_reasons = check_daemon(bot, now)
+        daemon_reasons = check_daemon(bot, now, entry)
         alert_if_due("telegram-daemon-silence", daemon_reasons)
 
         state[bot] = entry
-    save_state(state)
+    if not dry_run:
+        save_state(state)
     await nc.close()
     return 0
 

@@ -127,6 +127,13 @@ def classify(sample: Dict[str, Any], now: float, cfg: Dict[str, Any]) -> Dict[st
         "reasons": reasons,
         "idle_down": idle_down,
         "recycle_due": recycle_due,
+        # A restart can clear a wedged renderer once, but it cannot fix
+        # a genuinely logged-out profile. Track auth separately so the
+        # watchdog escalates instead of restart-looping on auth_failed;
+        # only a real logged-in + composer-ready sample clears it
+        # (idle-down proves nothing about auth).
+        "auth_failed": "auth_failed" in reasons or "sidebar_auth_fail" in reasons,
+        "auth_ok": bool(browser_running and logged_in and composer_ready),
     }
 
 
@@ -145,6 +152,8 @@ def decide(bot_state: Dict[str, Any], classification: Dict[str, Any], now: float
 
     consecutive_failures = int(bot_state.get("consecutive_failures", 0))
     restarts_this_incident = int(bot_state.get("restarts_this_incident", 0))
+    auth_restarts = int(bot_state.get("auth_restarts", 0) or 0)
+    max_auth_restarts = int(cfg.get("max_auth_restarts", 1))
     escalated = bool(bot_state.get("escalated", False))
     cooldown_until = float(bot_state.get("cooldown_until", 0) or 0)
 
@@ -167,7 +176,18 @@ def decide(bot_state: Dict[str, Any], classification: Dict[str, Any], now: float
             action = "none"
             reason = "cooldown"
         elif immediate or consecutive_failures >= failures_to_restart:
-            if restarts_this_incident >= max_failed_restarts:
+            if classification.get("auth_failed") and auth_restarts >= max_auth_restarts:
+                # Restart already tried for this auth incident and auth
+                # still fails: a human re-login is needed. Escalate
+                # once, then stop restarting until auth_ok resets this.
+                if escalated:
+                    action = "none"
+                    reason = "already_escalated_auth"
+                else:
+                    action = "escalate"
+                    reason = "auth_failed_needs_relogin"
+                    escalated = True
+            elif restarts_this_incident >= max_failed_restarts:
                 if escalated:
                     action = "none"
                     reason = "already_escalated"
@@ -284,7 +304,11 @@ def _default_fetch(bot: Dict[str, Any], cfg: Dict[str, Any]) -> Dict[str, Any]:
     url = bot.get("shim_health_url")
     if url:
         try:
-            with urllib.request.urlopen(url, timeout=5) as resp:
+            # /health on an auth-failed shim re-probes (multi-second);
+            # a 5s timeout mislabels slow-but-alive as shim_unreachable
+            # and hides the real auth_failed verdict.
+            timeout_s = float(cfg.get("shim_health_timeout_s", 15))
+            with urllib.request.urlopen(url, timeout=timeout_s) as resp:
                 body = resp.read().decode("utf-8")
                 sample["shim"] = json.loads(body)
         except Exception as exc:  # noqa: BLE001
@@ -298,9 +322,29 @@ def _default_restart(bot: Dict[str, Any], cfg: Dict[str, Any]) -> bool:
     units = [u for u in (muse, daemon) if u]
     if not units:
         return False
+    # Least privilege by default: plain systemctl restart, authorized
+    # by a polkit rule granting this user verb restart on exactly the
+    # guarded units (see browser-mcp-watchdog.polkit.rules.example).
+    # restart_use_sudo=true is an explicit opt-in fallback only; it must
+    # be a real JSON boolean. Always report the real return code.
+    use_sudo = cfg.get("restart_use_sudo") is True
+    cmd = (["sudo", "-n"] if use_sudo else []) + ["systemctl", "restart"] + units
     try:
-        subprocess.run(["systemctl", "restart"] + units, check=False, timeout=30)
-        return True
+        r = subprocess.run(cmd, check=False, timeout=30)
+        return r.returncode == 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _run_escalation_command(cfg: Dict[str, Any], bot: str, reason: str) -> bool:
+    """Optional operator ping on escalation: cfg escalation_command is an
+    argv list; {bot}/{reason} are substituted. No shell. Best-effort."""
+    cmd = cfg.get("escalation_command")
+    if not isinstance(cmd, list) or not cmd:
+        return False
+    argv = [str(a).replace("{bot}", bot).replace("{reason}", reason) for a in cmd]
+    try:
+        return subprocess.run(argv, check=False, timeout=30).returncode == 0
     except Exception:  # noqa: BLE001
         return False
 
@@ -407,6 +451,7 @@ def run_once(
                     restarted = _call_fetch(restart_fn, bot, cfg)
                     result["restart_attempted"] = restarted
                     verified = False
+                    t = now
                     if restarted:
                         deadline = now + verify_timeout_s
                         t = now
@@ -429,16 +474,27 @@ def run_once(
                         result["recovered"] = True
                     else:
                         restarts_this_incident += 1
-                        cooldown_until = t + cooldown_s
+                        # A restart command the OS refused never happened:
+                        # retry on the next cycle (short cooldown), not
+                        # after the full post-restart cooldown, and
+                        # escalate at once so a human hears about it.
+                        command_failed = not restarted
+                        cooldown_until = t + (
+                            float(cfg.get("restart_failed_cooldown_s", 60))
+                            if command_failed else cooldown_s)
                         result["recovered"] = False
-                        if restarts_this_incident >= max_failed_restarts and not escalated:
+                        if (command_failed or
+                                restarts_this_incident >= max_failed_restarts) and not escalated:
                             escalated = True
+                            reason = ("restart_command_failed" if command_failed
+                                      else "max_failed_restarts")
                             if escalation_file:
                                 _append_jsonl(escalation_file, {
                                     "ts": t, "bot": name, "action": "escalate",
-                                    "reason": "max_failed_restarts",
+                                    "reason": reason,
                                     "restarts_this_incident": restarts_this_incident,
                                 })
+                            _run_escalation_command(cfg, name, reason)
                             action = "escalate"
                             result["escalated"] = True
                 elif real_action == "escalate":
@@ -448,11 +504,18 @@ def run_once(
                             "reason": decision.get("reason", "escalate"),
                             "consecutive_failures": consecutive_failures,
                         })
+                    _run_escalation_command(cfg, name, decision.get("reason", "escalate"))
                     result["escalated"] = True
             else:
                 result["would_action"] = real_action
 
+        auth_restarts = int(bot_state.get("auth_restarts", 0) or 0)
+        if classification.get("auth_ok"):
+            auth_restarts = 0
+        elif action in ("restart", "recycle") and not dry_run and classification.get("auth_failed"):
+            auth_restarts += 1
         new_state = {
+            "auth_restarts": auth_restarts,
             "consecutive_failures": consecutive_failures,
             "restarts_this_incident": restarts_this_incident,
             "escalated": escalated,
