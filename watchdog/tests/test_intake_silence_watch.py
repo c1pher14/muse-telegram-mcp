@@ -188,5 +188,49 @@ class TestDryRunAlert(unittest.TestCase):
         self.assertEqual(len(lines), 2, lines)
 
 
+class TestNatsMembershipSkip(unittest.TestCase):
+    def test_push_bot_always_skipped(self):
+        orig = w.PUSH_INTAKE_BOTS
+        w.PUSH_INTAKE_BOTS = {"push-bot"}
+        try:
+            self.assertTrue(w.skip_nats_checks("push-bot", True, None))
+            self.assertTrue(w.skip_nats_checks("push-bot", False, set()))
+        finally:
+            w.PUSH_INTAKE_BOTS = orig
+
+    def test_missing_consumer_unlisted_skipped(self):
+        self.assertTrue(
+            w.skip_nats_checks("other-bot", False, {"nats-bot"}))
+
+    def test_missing_consumer_listed_not_skipped(self):
+        self.assertFalse(
+            w.skip_nats_checks("nats-bot", False, {"nats-bot"}))
+
+    def test_missing_consumer_unconfigured_not_skipped(self):
+        # No membership file configured: old behavior, missing
+        # consumer stays a silence signal.
+        self.assertFalse(w.skip_nats_checks("any-bot", False, None))
+
+    def test_existing_consumer_not_skipped(self):
+        self.assertFalse(
+            w.skip_nats_checks("other-bot", True, {"nats-bot"}))
+
+    def test_load_membership_unconfigured_is_none(self):
+        orig = w.NATS_ENABLED_FILE
+        w.NATS_ENABLED_FILE = None
+        try:
+            self.assertIsNone(w.load_nats_enabled_bots())
+        finally:
+            w.NATS_ENABLED_FILE = orig
+
+    def test_load_membership_missing_file_is_empty(self):
+        orig = w.NATS_ENABLED_FILE
+        w.NATS_ENABLED_FILE = "/nonexistent/nats-enabled.txt"
+        try:
+            self.assertEqual(w.load_nats_enabled_bots(), set())
+        finally:
+            w.NATS_ENABLED_FILE = orig
+
+
 if __name__ == "__main__":
     unittest.main()

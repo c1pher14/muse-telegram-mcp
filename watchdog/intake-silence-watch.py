@@ -49,6 +49,35 @@ Usage: intake-silence-watch.py [--dry-run]  (dry-run prints, sends nothing)
 import asyncio
 import json
 import os
+
+
+def _load_nats_env_file():
+    """Load NATS_* settings from the file named by NATS_ENV_FILE.
+
+    Optional authoritative env file (auth/TLS, mode 0600) so a service
+    unit does not need the values inline. No-op when NATS_ENV_FILE is
+    unset or unreadable; existing behavior is unchanged then.
+    """
+    path = os.environ.get("NATS_ENV_FILE")
+    if not path:
+        return
+    try:
+        with open(path) as fh:
+            text = fh.read()
+    except Exception:
+        return
+    for line in text.splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            key, value = line.split("=", 1)
+            if key.startswith("NATS_") or key == "BOT_NAME":
+                os.environ[key] = value
+    if "NATS_CA_FILE" not in text:
+        os.environ.pop("NATS_CA_FILE", None)
+
+
+_load_nats_env_file()
+import ssl
 import subprocess
 import sys
 import time
@@ -56,12 +85,39 @@ import time
 import nats
 
 NATS_URL = os.environ.get("NATS_URL")  # required; no default
-STREAM = "fleet"
+
+
+def nats_connect_kwargs():
+    """NATS auth/TLS from env, defaulting to unauthenticated."""
+    kwargs = {"connect_timeout": 10}
+    user = os.environ.get("NATS_USER")
+    password = os.environ.get("NATS_PASSWORD")
+    ca_file = os.environ.get("NATS_CA_FILE")
+    if user:
+        kwargs["user"] = user
+    if password:
+        kwargs["password"] = password
+    if ca_file:
+        kwargs["tls"] = ssl.create_default_context(cafile=ca_file)
+    return kwargs
+
+
+STREAM = os.environ.get("NATS_STREAM", "fleet")
 # Bots to watch, as a JSON list of bot ids. Defaults to one example bot.
 try:
     BOTS = json.loads(os.environ.get("BOTS_JSON") or '["example-bot"]')
 except Exception:
     BOTS = ["example-bot"]
+# Bots whose authoritative intake is HTTPS push, not NATS (comma list
+# in PUSH_INTAKE_BOTS): their stale NATS consumers climbing num_pending
+# is expected, not silence, so NATS signals are skipped for them; the
+# Telegram daemon check still runs.
+PUSH_INTAKE_BOTS = {
+    b.strip() for b in os.environ.get("PUSH_INTAKE_BOTS", "").split(",")
+    if b.strip()}
+# Optional NATS membership list (one bot id per line, A2A_NATS_ENABLED):
+# a listed bot fetches from NATS, any other bot is on push/list intake.
+NATS_ENABLED_FILE = os.environ.get("A2A_NATS_ENABLED")
 STATE_FILE = os.environ.get(
     "INTAKE_SILENCE_STATE_FILE", "intake-silence-watch.json")
 PENDING_DIR = os.environ.get(
@@ -107,6 +163,36 @@ def save_state(state):
     with open(tmp, "w") as fh:
         json.dump(state, fh)
     os.replace(tmp, STATE_FILE)
+
+
+def load_nats_enabled_bots():
+    """Bot ids listed in the A2A_NATS_ENABLED file, or None.
+
+    None means no membership file is configured, so membership is
+    unknown and a missing consumer stays a silence signal (the
+    pre-membership behavior). A configured but empty/missing file
+    means nobody is on NATS.
+    """
+    if not NATS_ENABLED_FILE:
+        return None
+    try:
+        with open(NATS_ENABLED_FILE) as fh:
+            return {line.strip() for line in fh if line.strip()}
+    except Exception:
+        return set()
+
+
+def skip_nats_checks(bot, consumer_exists, nats_enabled):
+    """True when NATS signals do not apply to this bot.
+
+    Push-intake bots never pull from NATS. A bot with no consumer and
+    no membership listing is likewise not on NATS; a listed bot whose
+    consumer is missing is a real signal and must not be skipped.
+    """
+    if bot in PUSH_INTAKE_BOTS:
+        return True
+    return (not consumer_exists and nats_enabled is not None
+            and bot not in nats_enabled)
 
 
 def send_alert(bot, signal, reason, dry_run):
@@ -350,11 +436,15 @@ async def main():
         log("NATS_URL is not set; cannot connect")
         return 2
     try:
-        nc = await nats.connect(NATS_URL, connect_timeout=10)
+        nc = await nats.connect(NATS_URL, **nats_connect_kwargs())
     except Exception as exc:
         log(f"NATS connect fail: {exc}")
         return 2
     js = nc.jetstream()
+    nats_enabled = load_nats_enabled_bots()
+    log("nats-enabled bots: %s" % (
+        "unconfigured" if nats_enabled is None
+        else sorted(nats_enabled) or "none"))
     for bot in BOTS:
         entry = state.get(bot, {})
         # Migrate the pre-P1 single cooldown: it guarded the NATS signal.
@@ -382,13 +472,32 @@ async def main():
             info = await js.consumer_info(STREAM, f"{bot}-intake")
             num_pending = info.num_pending
             ack_pending = info.num_ack_pending
+            consumer_exists = True
+            consumer_exc = None
         except Exception as exc:
+            consumer_exists = False
+            consumer_exc = exc
+            num_pending = 0
+            ack_pending = 0
+        if skip_nats_checks(bot, consumer_exists, nats_enabled):
+            # Not on NATS intake: no consumer is expected. Clear stale
+            # NATS tracking so a future flip-back starts clean, run the
+            # (independent) Telegram daemon check, and move on.
+            log(f"{bot}: not on NATS intake (push-authoritative or "
+                f"consumer missing / not in membership file) - "
+                f"skipping NATS checks")
+            entry.pop("pending_since", None)
+            entry["pending_ids"] = {}
+            daemon_reasons = check_daemon(bot, now, entry)
+            alert_if_due("telegram-daemon-silence", daemon_reasons)
+            state[bot] = entry
+            continue
+        if not consumer_exists:
             # Missing consumer is itself a silence signal (intake never
             # flipped, or the consumer was deleted) - do NOT skip the
             # pending-file check below.
-            nats_reasons.append(f"consumer {bot}-intake missing: {exc}")
-            num_pending = 0
-            ack_pending = 0
+            nats_reasons.append(
+                f"consumer {bot}-intake missing: {consumer_exc}")
         # Sustained num_pending: messages waiting, consumer not pulling.
         if num_pending > 0:
             first = entry.get("pending_since")
