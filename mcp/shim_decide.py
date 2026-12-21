@@ -717,6 +717,15 @@ def _maybe_auto_approve_locked(bot, card_text, decide_fn, extra_labels=""):
     try:
         if not has_always_records(bot):
             return False, None, "", {"reason": "no-store"}
+        # Pre-match BEFORE any decide: the always probe IS the decide
+        # when the card has an Always button, so probing an unmatched
+        # card would approve something the owner never always-allowed.
+        if not find_always(bot, card_text, extra_labels):
+            tasks, cores = parse_review_labels(extra_labels)
+            return False, NOBUTTON, "", {
+                "reason": "no-match",
+                "parsed_tasks": sorted(tasks),
+                "parsed_cores": sorted(cores)}
         ok, kind, detail = decide_fn(True, True)
         if ok:
             rec = record_always(bot, card_text,

@@ -450,14 +450,58 @@ def _resolve_session_token(token):
 # stream registry
 # --------------------------------------------------------------------------
 
+def _notify_reply_ready(stream):
+    """Bot DM ping when a Mini App reply lands.
+
+    Mini App replies never touch the Telegram chat, so Telegram has
+    nothing to notify about when the app is backgrounded. One ping per
+    stream (dedup flag), notification explicitly enabled, short text
+    with no reply content. TG_NOTIFY_ON_DONE=0 disables. Never raises.
+    """
+    if os.environ.get("TG_NOTIFY_ON_DONE", "1").strip().lower() in (
+            "0", "false", "no", "off"):
+        return False
+    with stream["lock"]:
+        if stream.get("notified"):
+            return False
+        stream["notified"] = True
+        bot = stream.get("bot")
+        user_id = stream.get("user_id") or ALLOWED_USER_ID
+    try:
+        token = _read_bot_token(bot)
+        if not token or not user_id:
+            return False
+        payload = json.dumps({
+            "chat_id": user_id,
+            "text": "Reply ready in the Mini App.",
+            "disable_notification": False,
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            "https://api.telegram.org/bot%s/sendMessage" % token,
+            data=payload,
+            headers={"content-type": "application/json"},
+            method="POST")
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status == 200
+    except Exception:
+        LOGGER.warning("reply-ready notify failed bot=%s", bot)
+        return False
+
+
 def _finish_stream(stream, error=None):
     """Mark a stream finished (optionally with an error) and wake subscribers."""
+    first_finish = False
     with stream["lock"]:
         if error and not stream["error"]:
             stream["error"] = error
+        if not stream["done"]:
+            first_finish = True
         stream["done"] = True
         if stream["finished_at"] is None:
             stream["finished_at"] = time.time()
+    if first_finish and not error and not stream.get("error"):
+        threading.Thread(target=_notify_reply_ready, args=(stream,),
+                         daemon=True).start()
 
 
 def _append_delta(stream, text):

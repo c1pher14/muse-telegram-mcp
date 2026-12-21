@@ -246,7 +246,7 @@ class TestMaybeAutoApprove(unittest.TestCase):
         s.record_always("example-bot", CARD_TASKS, DETAIL_TASKS, 111111111, "test")
         fn = FakeDecide([(False, s.NOBUTTON, DETAIL_TASKS),
                          (True, s.OK, "")])
-        decided, _k, _d, info = s.maybe_auto_approve("example-bot", CARD_TASKS_8, fn)
+        decided, _k, _d, info = s.maybe_auto_approve("example-bot", CARD_TASKS_8, fn, extra_labels=DETAIL_TASKS)
         self.assertTrue(decided)
         self.assertTrue(info["fallback_once"])
         self.assertEqual(fn.calls, [(True, True), (True, False)])
@@ -266,21 +266,37 @@ class TestMaybeAutoApprove(unittest.TestCase):
             return (True, s.OK, "")
         threads = [threading.Thread(
             target=s.maybe_auto_approve,
-            args=("example-bot", CARD_TASKS, decide_fn)) for _ in range(4)]
+            args=("example-bot", CARD_TASKS, decide_fn, DETAIL_TASKS)) for _ in range(4)]
         for t in threads: t.start()
         for t in threads: t.join()
         self.assertEqual(active["max"], 1)
+
+
+    def test_unmatched_card_with_always_button_never_probed(self):
+        # Seed an unrelated record; card has an Always button (decide
+        # would succeed) but matches nothing: decide must not be called.
+        s.record_always("example-bot", CARD_TASKS, DETAIL_TASKS, 111111111, "test")
+        fn = FakeDecide([(True, s.OK, "")])
+        other = DETAIL_TASKS.replace("Event Hook:a2a Intake",
+                                     "Project Alpha nightly sync")
+        decided, _k, _d, info = s.maybe_auto_approve(
+            "example-bot", CARD_TASKS, fn, extra_labels=other)
+        self.assertFalse(decided)
+        self.assertEqual(info["reason"], "no-match")
+        self.assertEqual(fn.calls, [])
 
     def test_no_match_prompts_instead(self):
         s.record_always("example-bot", CARD_TASKS, DETAIL_TASKS, 111111111, "test")
         other = DETAIL_TASKS.replace("Event Hook:a2a Intake",
                                      "Project Alpha nightly sync")
         fn = FakeDecide([(False, s.NOBUTTON, other)])
-        decided, kind, _d, info = s.maybe_auto_approve("example-bot", CARD_TASKS, fn)
+        decided, kind, _d, info = s.maybe_auto_approve(
+            "example-bot", CARD_TASKS, fn, extra_labels=other)
         self.assertFalse(decided)
         self.assertEqual(kind, s.NOBUTTON)
-        # Probe only — the once-decide must NOT fire without a match.
-        self.assertEqual(fn.calls, [(True, True)])
+        # No probe at all without a pre-match: the always probe IS a
+        # decide when the card has an Always button.
+        self.assertEqual(fn.calls, [])
 
 
 # Coreless follow-up (2026-12-01): the merged driver stopped reporting the
@@ -375,9 +391,11 @@ class TestExampleBotCorelessMatch(unittest.TestCase):
         self._record_cores_only()
         fn = FakeDecide([(False, s.NOBUTTON, DETAIL_CORELESS_OTHER_TASK)])
         decided, _k, _d, info = s.maybe_auto_approve(
-            "example-bot", CARD_TASKS, fn)
+            "example-bot", CARD_TASKS, fn,
+            extra_labels=DETAIL_CORELESS_OTHER_TASK)
         self.assertFalse(decided)
         self.assertEqual(info["reason"], "no-match")
+        self.assertEqual(fn.calls, [])
         self.assertEqual(info["parsed_tasks"], ["Project Alpha nightly sync"])
         self.assertEqual(info["parsed_cores"], [])
 

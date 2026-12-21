@@ -132,3 +132,26 @@ class TestRaceThroughProcessTextTurn(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestRelayNormalizedDedup(unittest.TestCase):
+    def test_markdown_variant_matches_delivered(self):
+        delivered = "**Done** bro, see [the report](https://example.com/x)."
+        delta = "Done bro, see the report."
+        self.assertTrue(d._relay_digests(delivered) & d._relay_digests(delta))
+
+    def test_whitespace_variant_matches(self):
+        self.assertTrue(
+            d._relay_digests("line one\n\nline  two")
+            & d._relay_digests("line one line two"))
+
+    def test_different_text_no_match(self):
+        self.assertFalse(
+            d._relay_digests("reply one") & d._relay_digests("reply two"))
+
+    def test_suppress_stores_normalized_and_joined(self):
+        state = {}
+        d._suppress_relay_replies(state, ["**Hello**", "world"])
+        suppress = set(state["relay_suppress"])
+        self.assertTrue(suppress & d._relay_digests("Hello"))
+        self.assertTrue(suppress & d._relay_digests("Hello\n\nworld"))

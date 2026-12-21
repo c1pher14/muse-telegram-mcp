@@ -1548,6 +1548,24 @@ def text_digest(text):
     return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
 
 
+def _normalized_text(text):
+    """Formatting-insensitive form for relay dedup: the DOM delta text
+    and the delivered Telegram bubble differ in markdown/whitespace,
+    so exact-text digests missed and the relay re-sent the same reply
+    minutes later. Strip markdown markers, collapse whitespace."""
+    t = str(text or "")
+    t = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", t)  # links -> label
+    t = re.sub(r"[*_`#>~]", "", t)
+    t = re.sub(r"\s+", " ", t)
+    return t.strip().lower()
+
+
+def _relay_digests(text):
+    """Raw + normalized digests; check/store both for compat."""
+    raw = str(text or "").strip()
+    return {text_digest(raw), text_digest(_normalized_text(raw))}
+
+
 # Contiguous offset tracking (message-loss race fix, 2026-11-24): text turns
 # run in a thread pool (max_workers=4) while commands/voice/media are handled
 # synchronously in the main loop, so a later update can complete (and persist
@@ -1587,10 +1605,11 @@ def _mark_offsets_done(state, next_offsets):
 def _suppress_relay_replies(state, texts):
     with _STATE_LOCK:
         suppress = list(state.get("relay_suppress", []))
-        for text in texts:
-            digest = text_digest(str(text or "").strip())
-            if digest not in suppress:
-                suppress.append(digest)
+        joined = "\n\n".join(str(t or "") for t in texts)
+        for text in list(texts) + [joined]:
+            for digest in _relay_digests(text):
+                if digest not in suppress:
+                    suppress.append(digest)
         state["relay_suppress"] = suppress[-500:]
         save_state(state)
 
@@ -1640,10 +1659,10 @@ def _relay_mark_forwarded(state, msgs):
         text = str(text or "").strip()
         if not text:
             continue
-        digest = text_digest(text)
-        if digest not in forwarded_set:
-            forwarded_set.add(digest)
-            forwarded.append(digest)
+        for digest in _relay_digests(text):
+            if digest not in forwarded_set:
+                forwarded_set.add(digest)
+                forwarded.append(digest)
     state["relay_forwarded"] = forwarded[-500:]
 
 
@@ -1827,6 +1846,7 @@ def relay_muse_deltas(state):
         if not text:
             continue
         digest = text_digest(text)
+        digests = _relay_digests(text)
         if origin == "browser" and not pending_fresh:
             # Reply to a prompt the owner typed in the browser. They are
             # already looking at it - forwarding it to Telegram is just a
@@ -1834,20 +1854,22 @@ def relay_muse_deltas(state):
             # (A pending turn overrides this: the daemon itself is waiting
             # for a reply on this thread, so the deltas are the expected
             # reply even if attribution called them browser-origin.)
-            if digest not in forwarded_set:
-                forwarded_set.add(digest)
-                forwarded.append(digest)
+            for _d in digests:
+                if _d not in forwarded_set:
+                    forwarded_set.add(_d)
+                    forwarded.append(_d)
             log.info("Muse delta relay: skipped browser-origin delta (%d chars)", len(text))
             continue
-        if digest in suppress:
+        if digests & set(suppress):
             # Promote to forwarded: a suppressed reply that re-appears
             # in a later delta window must still be recognised as seen.
-            consumed_suppress.add(digest)
-            if digest not in forwarded_set:
-                forwarded_set.add(digest)
-                forwarded.append(digest)
+            consumed_suppress.update(digests & set(suppress))
+            for _d in digests:
+                if _d not in forwarded_set:
+                    forwarded_set.add(_d)
+                    forwarded.append(_d)
             continue
-        if digest in forwarded_set:
+        if digests & forwarded_set:
             continue
         new_texts.append((digest, text))
 
@@ -1982,7 +2004,8 @@ def send_reply(chat_id, text, reply_markup=None):
     send used to be silently swallowed here."""
     for i in range(0, len(text), 4000):
         chunk = text[i : i + 4000]
-        payload = {"chat_id": chat_id, "text": chunk}
+        payload = {"chat_id": chat_id, "text": chunk,
+                   "disable_notification": False}
         if i == 0 and reply_markup is not None:
             payload["reply_markup"] = reply_markup
         try:
