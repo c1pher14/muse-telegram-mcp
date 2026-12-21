@@ -1441,7 +1441,7 @@ def save_state(state):
     _state_dir = os.path.dirname(STATE_FILE)
     if _state_dir:
         os.makedirs(_state_dir, exist_ok=True)
-    tmp = STATE_FILE + ".tmp"
+    tmp = STATE_FILE + ".tmp.%d" % threading.get_ident()  # per-thread: concurrent savers must not share a tmp path
     with open(tmp, "w") as f:
         json.dump(snapshot, f)
     os.replace(tmp, STATE_FILE)
@@ -1920,6 +1920,36 @@ def send_reply(chat_id, text, reply_markup=None):
 
 def approval_keyboard():
     return {"inline_keyboard": [[{"text": "Approve once", "callback_data": "appr:approve"}, {"text": "Always approve", "callback_data": "appr:always"}, {"text": "Deny", "callback_data": "appr:deny"}]]}
+
+
+_RELAY_LOCK = threading.Lock()
+
+
+def _relay_deltas_async(state):
+    """Run relay_muse_deltas in a background thread, one at a time.
+
+    If a relay is already running, skip this cycle: the next poll
+    batch re-triggers it, and deltas are cursor-based so nothing is
+    lost by coalescing.
+    """
+    if not _RELAY_LOCK.acquire(blocking=False):
+        return
+    def _run():
+        try:
+            relay_muse_deltas(state)
+        except Exception as e:
+            log.error("Muse delta relay failed (polling continues): %s",
+                      e, exc_info=True)
+        finally:
+            _RELAY_LOCK.release()
+    threading.Thread(target=_run, name="delta-relay", daemon=True).start()
+
+
+def react_to_inbound_async(chat_id, message_id):
+    """Inbound reaction off the ack path (one HTTP round trip)."""
+    threading.Thread(
+        target=react_to_inbound, args=(chat_id, message_id),
+        name="inbound-reaction", daemon=True).start()
 
 
 def react_to_inbound(chat_id, message_id):
@@ -3472,14 +3502,13 @@ def main():
         _batch_received_at = time.time()
         _batch_count = len(updates.get("result", []))
         write_status(state)
-        try:
-            relay_muse_deltas(state)
-        except Exception as e:
-            # Round 4: the relay used to run unguarded here, so any
-            # unexpected relay failure (bad /muse/read payload, corrupt
-            # state value, save_state error) killed the whole daemon.
-            # A failed relay poll must never take down Telegram polling.
-            log.error("Muse delta relay failed (polling continues): %s", e, exc_info=True)
+        # Relay runs OFF the ack path: it polls the shim (seconds when
+        # the browser is busy) and used to sit between getUpdates
+        # returning and the user's ack/typing, adding ~2.7s median
+        # recv->ack latency (timings.jsonl, Dec 2026). Ack first,
+        # relay in a guarded background thread; a failed relay poll
+        # must never take down Telegram polling either.
+        _relay_deltas_async(state)
         batched_update_ids = set()
         _poison_unparsed = False
         for update_index, update in enumerate(updates.get("result", [])):
@@ -3520,8 +3549,9 @@ def main():
                     last_activity = time.time()
                     continue
                 inbound_message = update.get("message") or update.get("edited_message") or {}
-                react_to_inbound(chat_id=inbound_message.get("chat", {}).get("id"),
-                                 message_id=inbound_message.get("message_id"))
+                react_to_inbound_async(
+                    chat_id=inbound_message.get("chat", {}).get("id"),
+                    message_id=inbound_message.get("message_id"))
 
                 if kind == "command":
                     chat_id, cmd, arg = data
