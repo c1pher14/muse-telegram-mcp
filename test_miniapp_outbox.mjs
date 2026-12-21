@@ -92,3 +92,14 @@ test('pendingEchoed legacy record without baseline keeps old behavior', () => {
   assert.equal(MiniApp.pendingEchoed({ text: 'hi' }, [{ role: 'user', text: 'hi' }]), true)
   assert.equal(MiniApp.pendingEchoed({ text: 'hi' }, [{ role: 'assistant', text: 'hi' }]), false)
 })
+
+test('dedupeAgainstDom keeps legitimate repeat-text copies', () => {
+  const { MiniApp } = loadMiniApp({ testFlag: true })
+  const node = (role, text) => ({ dataset: { msgRole: role, msgText: text }, className: 'msg ' + role, textContent: text })
+  const container = {
+    querySelectorAll: (sel) => sel === '[data-msg-key]' ? [] : [node('user', 'ok')],
+  }
+  const incoming = [{ role: 'user', text: 'ok' }, { role: 'user', text: 'ok' }]
+  const kept = MiniApp.dedupeAgainstDom(container, incoming)
+  assert.equal(kept.length, 1)
+})

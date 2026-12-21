@@ -3469,13 +3469,19 @@ function dedupeAgainstDom(container, messages) {
         else if (el.className.indexOf("assistant") !== -1) role = "assistant";
       }
       if (text === "" && el) text = el.textContent || "";
-      seenSigs[role + "\u0000" + text.trim()] = true;
+      const sig = role + "\u0000" + text.trim();
+      seenSigs[sig] = (seenSigs[sig] || 0) + 1;
     }
+    // Count-based signature dedupe: a keyless repeat ("ok" sent twice)
+    // must survive once per extra copy beyond what the DOM already
+    // shows. Presence-based filtering dropped every legitimate repeat.
     return messages.filter(function (m) {
       if (m && typeof m.key === "string" && m.key !== "") return !seenKeys[m.key];
       const role = m && typeof m.role === "string" ? m.role : "";
       const text = m && typeof m.text === "string" ? m.text : "";
-      return !seenSigs[role + "\u0000" + text.trim()];
+      const sig = role + "\u0000" + text.trim();
+      if (seenSigs[sig] > 0) { seenSigs[sig] -= 1; return false; }
+      return true;
     });
   } catch (e) {
     return messages;
