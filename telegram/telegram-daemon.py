@@ -1199,6 +1199,94 @@ def _retry_after_s(e):
     return int(m.group(1)) if m else None
 
 
+def _sanitize_activity(lines):
+    """Activity text is untrusted: strip URLs/paths, cap, dedupe.
+    Mirrors driver sanitizeActivity (defense in depth)."""
+    out = []
+    for raw in lines or []:
+        s = str(raw or "").split("\n")[0].strip()
+        s = re.sub(r"https?://\S+", "", s, flags=re.I)
+        s = re.sub(r"(?:^|\s)(?:/[\w.-]+){2,}/?", " ", s)
+        s = re.sub(r"\s+", " ", s).strip()[:120]
+        if s and s not in out:
+            out.append(s)
+        if len(out) >= 3:
+            break
+    return out
+
+
+def _open_in_claude_keyboard(thread_url):
+    if thread_url and str(thread_url).startswith("https://") \
+            and "/thread/" in str(thread_url):
+        return {"inline_keyboard": [[
+            {"text": "Open in Muse", "url": str(thread_url)}]]}
+    return None
+
+
+class ActivityStatus:
+    """Browser-watch status message (round 9): ONE silent message per
+    long turn, private chats only (activity text must not leak into
+    groups), edited in place >=10s apart and only on change, deleted
+    at turn end. Shows only real scraped activity or honest elapsed;
+    never invents work. Screenshot deliberately not built: a viewport
+    capture can contain other chats/secrets and bypasses text
+    redaction (Apinex round-9 review, both models)."""
+
+    def __init__(self, chat_id, thread_url=None):
+        self.chat_id = chat_id
+        self.thread_url = thread_url
+        self.message_id = None
+        self.last_text = None
+        self.last_edit = 0.0
+        self.enabled = (
+            chat_id is not None and int(chat_id) > 0
+            and os.environ.get("TG_ACTIVITY_STATUS", "1") != "0")
+
+    def update(self, activity, elapsed_s, now=None):
+        if not self.enabled or elapsed_s < float(
+                os.environ.get("TG_ACTIVITY_MIN_S", "30")):
+            return
+        now = time.time() if now is None else now
+        lines = _sanitize_activity(activity)
+        text = "Working — %ds elapsed" % int(elapsed_s)
+        if lines:
+            text += "\n" + "\n".join("• " + s for s in lines)
+        if text == self.last_text:
+            return
+        if self.message_id is not None and now - self.last_edit < float(
+                os.environ.get("TG_ACTIVITY_EDIT_S", "10")):
+            return
+        try:
+            if self.message_id is None:
+                payload = {"chat_id": self.chat_id, "text": text,
+                           "disable_notification": True}
+                kb = _open_in_claude_keyboard(self.thread_url)
+                if kb:
+                    payload["reply_markup"] = kb
+                r = tg_call("sendMessage", payload, timeout=15)
+                self.message_id = ((r or {}).get("result") or {}).get(
+                    "message_id")
+            else:
+                tg_call("editMessageText",
+                        {"chat_id": self.chat_id,
+                         "message_id": self.message_id, "text": text},
+                        timeout=15)
+            self.last_text = text
+            self.last_edit = now
+        except Exception as e:
+            log.warning("activity status update failed: %s", e)
+
+    def finish(self):
+        if self.message_id is not None:
+            try:
+                tg_call("deleteMessage",
+                        {"chat_id": self.chat_id,
+                         "message_id": self.message_id}, timeout=15)
+            except Exception:
+                pass
+            self.message_id = None
+
+
 class StreamedReply:
     """One turn's streamed Telegram messages, keyed by bubble index."""
 
@@ -1595,6 +1683,8 @@ def _muse_wait_loop(prompt, send, thread_url, started, state, chat_id,
     noted = False
     prompt_confirmed = False
     typing_on = True
+    approval_surfaced = False
+    status = ActivityStatus(chat_id, thread_url)
     while True:
         typing.heartbeat()
         # Burst schedule (round 8 A+): 20s bursts until the prompt is
@@ -1620,6 +1710,7 @@ def _muse_wait_loop(prompt, send, thread_url, started, state, chat_id,
                     state["relay_pending_turn"]["chat_id"] = int(chat_id)
                 save_state(state)
             log.warning("muse_wait transport failed but turn may be live: left relay_pending_turn so a late reply is delivered")
+            status.finish()
             raise
         if isinstance(r, dict) and r.get("error") and not r.get("reply") and not r.get("messages"):
             err = str(r.get("error"))
@@ -1644,6 +1735,7 @@ def _muse_wait_loop(prompt, send, thread_url, started, state, chat_id,
                     state["relay_pending_turn"]["chat_id"] = int(chat_id)
                 save_state(state)
                 log.warning("prompt-not-seen but turn may be live: left relay_pending_turn so a late reply is delivered")
+            status.finish()
             raise RuntimeError(err)
         bubbles = [str(b or "").strip() for b in ((r or {}).get("messages") or [])]
         bubbles = [b for b in bubbles if b]
@@ -1661,6 +1753,18 @@ def _muse_wait_loop(prompt, send, thread_url, started, state, chat_id,
                     typing.stop(); typing_on = False
             elif not typing_on:
                 typing = TypingHeartbeat(chat_id).start(); typing_on = True
+        if isinstance(r, dict) and r.get("timedOut"):
+            # Browser-watch (round 9): real activity or honest elapsed,
+            # one silent edited status message, private chats only.
+            status.update(r.get("activity"), time.time() - started)
+            # Mid-turn approval: surface now, not at turn end. Note
+            # dedupe in check_approval_note stops the turn-end re-send.
+            if needs_approval and not approval_surfaced and chat_id is not None:
+                approval_surfaced = True
+                try:
+                    check_approval_note(chat_id)
+                except Exception as e:
+                    log.warning("mid-turn approval note failed: %s", e)
         if not (isinstance(r, dict) and r.get("timedOut")):
             # Turn finished (or is waiting on an approval card, which the
             # caller surfaces with check_approval_note as before).
@@ -1669,6 +1773,7 @@ def _muse_wait_loop(prompt, send, thread_url, started, state, chat_id,
             _MUSE_STATUS.update({"ok": True, "error": None,
                                  "success_at": int(time.time())})
             typing.stop()
+            status.finish()
             return bubbles, True
         elapsed = time.time() - started
         if elapsed >= budget_s:
@@ -1690,6 +1795,7 @@ def _muse_wait_loop(prompt, send, thread_url, started, state, chat_id,
                 except Exception as e:
                     log.warning("still-working note failed: %s", e)
             typing.stop()
+            status.finish()
             return [], False
         if chat_id is not None and not noted and elapsed >= _LONG_TURN_STILL_WORKING_S:
             noted = True
@@ -3397,6 +3503,9 @@ def _approval_display(data):
     )
 
 
+_APPROVAL_NOTE_DEDUPE = {}
+
+
 def check_approval_note(chat_id):
     """Check whether Muse is waiting for an approval decision, and if so
     tell the user. Never raises — a failed check just means no note.
@@ -3411,6 +3520,7 @@ def check_approval_note(chat_id):
         return
     text = (data or {}).get("approval")
     if not text:
+        _APPROVAL_NOTE_DEDUPE.clear()
         # No approval pending: the previous one is gone (decided or
         # expired), so drop the dedupe. Otherwise the next approval with
         # the same generic text would never get a button.
@@ -3441,6 +3551,12 @@ def check_approval_note(chat_id):
     except Exception as e:
         log.warning("Always-allow auto-approve check failed: %s", e)
     display = _approval_display(data)
+    # Single-shot dedupe (round 9): mid-turn surfacing + turn-end check
+    # + watchdog must not send the same approval note repeatedly.
+    _dk = hashlib.sha256(display.encode()).hexdigest()
+    if time.time() - _APPROVAL_NOTE_DEDUPE.get(_dk, 0) < 180:
+        return
+    _APPROVAL_NOTE_DEDUPE[_dk] = time.time()
     # One collapsed message: note + decide buttons + Mini App button.
     # (Was: note here, then a second Web App button DM to the owner —
     # two pings, and the button landed in DM even for a group origin.)
@@ -3448,6 +3564,9 @@ def check_approval_note(chat_id):
     _mini = miniapp_keyboard()
     if _mini:
         _kb = _kb + _mini["inline_keyboard"]
+    _open = _open_in_claude_keyboard((data or {}).get("threadUrl"))
+    if _open:
+        _kb = _kb + _open["inline_keyboard"]
     send_reply(
         chat_id,
         display +

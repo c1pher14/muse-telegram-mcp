@@ -325,6 +325,22 @@ export function isTargetDeadError(e) {
   return /Target crashed|Target page, context or browser has been closed/i.test(e?.message || String(e || ''))
 }
 
+/** Browser-watch activity lines (round 9): scraped tool/activity card
+ *  text is untrusted surface area — it can carry URLs, file paths, and
+ *  other-chat titles. Strip those, cap length/count, drop empties and
+ *  duplicates. Never invent activity: selector miss returns []. */
+export function sanitizeActivity(lines) {
+  const out = []
+  for (const raw of lines || []) {
+    let s = String(raw || '').split('\n')[0].trim()
+    s = s.replace(/https?:\/\/\S+/gi, '').replace(/(?:^|\s)(?:\/[\w.-]+){2,}\/?/g, ' ')
+      .replace(/\s+/g, ' ').trim().slice(0, 120)
+    if (s && !out.includes(s)) out.push(s)
+    if (out.length >= 3) break
+  }
+  return out
+}
+
 class MuseDriver {
   constructor() {
     this.ctx = null
@@ -1155,6 +1171,7 @@ class MuseDriver {
     const items = await readWindow()
     const reply = (items.length ? items[items.length - 1] : lastText).trim()
     const needsApproval = (await p.locator(SELECTORS.approvalStack).count()) > 0
+    const activity = timedOut ? await this._activity(p) : []
 
     // Flush any remainder that arrived after the last stable commit.
     if (onDelta && reply && reply !== committed && reply.startsWith(committed)) {
@@ -1169,7 +1186,27 @@ class MuseDriver {
       ...(this.lastError ? { error: this.lastError } : {}),
       ...(timedOut ? { timedOut: true } : {}),
       ...(needsApproval ? { needsApproval: true } : {}),
+      ...(activity.length ? { activity } : {}),
     }
+  }
+
+  /** Activity/tool card titles from the newest assistant message
+   *  (browser-watch, round 9). Candidate selectors only; any miss or
+   *  error returns [] and the caller degrades to elapsed-only. Runs
+   *  inside the serial wait, so no extra page contention. */
+  async _activity(p) {
+    try {
+      const lines = await p.evaluate(() => {
+        const items = document.querySelectorAll('[data-message-item][data-message-role="assistant"]')
+        const last = items[items.length - 1]
+        if (!last) return []
+        const sels = '[data-testid*="tool"],[data-testid*="activity"],[data-testid*="browser"],[data-activity]'
+        return [...last.querySelectorAll(sels)]
+          .map((el) => (el.getAttribute('aria-label') || el.innerText || '').trim())
+          .filter(Boolean)
+      })
+      return sanitizeActivity(lines)
+    } catch { return [] }
   }
 
   /** Send a prompt and wait for the full assistant reply. */
