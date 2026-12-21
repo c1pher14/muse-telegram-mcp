@@ -149,6 +149,13 @@ class LoadBots(unittest.TestCase):
         for field in ("display_name", "username", "shim_port", "shim_url"):
             self.assertIn(field, entry)
 
+    def test_single_quoted_bots_json_tolerated(self):
+        # systemd EnvironmentFile keeps single quotes literally; a
+        # shell-style BOTS_JSON='{...}' must not fall back silently.
+        bots = br.load_bots(
+            env={"BOTS_JSON": "'" + '{"alpha": {"username": "alphabot"}}' + "'"})
+        self.assertEqual(list(bots), ["alpha"])
+
 
 if __name__ == "__main__":
     unittest.main()

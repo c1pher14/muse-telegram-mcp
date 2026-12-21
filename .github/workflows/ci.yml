@@ -48,7 +48,7 @@ jobs:
           for t in mcp/test_*.py telegram/test_*.py \
                    watchdog/test_browser_mcp_watchdog.py \
                    watchdog/tests/test_*.py \
-                   tools/fleet-usage/test_*.py; do
+                   tools/fleet-usage/test_*.py deploy/test_*.py; do
             echo "== $t"
             python3 -m unittest discover \
               -s "$(dirname "$t")" -p "$(basename "$t")" || exit 1

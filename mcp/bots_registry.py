@@ -186,6 +186,14 @@ def parse_bots_json(raw):
     """Parse a BOTS_JSON string into the canonical registry, or {}."""
     if not raw or not isinstance(raw, str):
         return {}
+    raw = raw.strip()
+    # systemd EnvironmentFile does not strip single quotes, so a
+    # shell-style BOTS_JSON='{...}' reaches us with literal quotes and
+    # silently fell back to the example bot (found live 2026-12-21).
+    # Tolerate one surrounding quote pair; correct emitters
+    # (deploy/gen_bot_env.py) write proper systemd quoting.
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):
+        raw = raw[1:-1]
     try:
         return normalize_bots(json.loads(raw))
     except Exception:

@@ -45,6 +45,16 @@ chmod 700 tg-secure
 cp deploy/systemd/env/shim.env.example   bots/example-bot/shim.env
 cp deploy/systemd/env/daemon.env.example bots/example-bot/daemon.env
 cp deploy/systemd/env/miniapp.env.example miniapp.env
+# Fleet roll / adding a bot to an existing fleet: generate each bot's
+# env from a known-good template instead of hand-editing. Dry-run first
+# (keys-only diff, values never printed); validation refuses missing
+# MCP_DIR, non-https Mini App URLs, non-loopback shim URLs, duplicate
+# keys, and strips stale NATIVE_* unless --allow-native:
+#   python3 deploy/gen_bot_env.py --kind daemon \
+#       --template bots/<canary>/daemon.env --target bots/<slug>/daemon.env
+#   python3 deploy/gen_bot_env.py --kind shim \
+#       --template bots/<canary>/shim.env --target bots/<slug>/shim.env
+# Re-run with --write to apply (atomic, backup first, 0600).
 # Fill in every empty value. daemon.env and tokens/<slug>/token.env
 # hold the BotFather token: chmod 600 both.
 sudo cp deploy/systemd/muse-mcp@.service \
