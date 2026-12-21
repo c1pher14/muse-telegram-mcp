@@ -558,7 +558,14 @@ class MuseDriver {
       return { browserRunning: false, url: null, loggedIn: false, composerReady: false, authState: 'browser_down', sidebarReady: false, shimAgeS, profileDir: PROFILE_DIR, headless: HEADLESS, queueDepth: this._serialDepth, readQueueDepth: this._readDepth, idle: this.isIdle() }
     }
     const auth = await this.checkAuth()
-    const composerReady = await this.hasComposer(2500)
+    let composerReady = await this.hasComposer(2500)
+    // Transient DOM miss: during navigation/re-render the editor is
+    // briefly not visible, which used to flag a healthy bot
+    // composer_not_ready for one watchdog cycle (99 of 101 unhealthy
+    // bot-cycles in 24h were single-cycle self-recoveries). One retry
+    // before declaring not-ready, ONLY when auth already proved ok so
+    // a real logout is never delayed or masked.
+    if (!composerReady && auth.ok) composerReady = await this.hasComposer(1500)
     // Auth vs DOM: a sidebar/composer miss is NEVER a logout verdict.
     // authState distinguishes a real auth failure (auth endpoint says
     // not-ok) from a DOM that has not rendered and from a probe error

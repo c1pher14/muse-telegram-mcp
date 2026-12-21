@@ -442,6 +442,22 @@ def run_once(
             "action": action,
             "consecutive_failures": consecutive_failures,
             "dry_run": dry_run,
+            # Transient vs sustained (round 13): a first failure with no
+            # action is a transient candidate — it only counts as a
+            # self-recovered transient if the next cycle is healthy.
+            # Sustained = 2+ consecutive failures or a restart/escalate
+            # action. Soak gates FAIL on sustained; transients are
+            # budgeted (probe flakiness during DOM re-render is
+            # inherent; zero-tolerance made the gate unachievable
+            # without masking real wedges).
+            "transient": (not classification["healthy"]
+                          and consecutive_failures == 1
+                          and action == "none"),
+            "sustained": (not classification["healthy"]
+                          and (consecutive_failures >= 2
+                               or action in ("restart", "escalate",
+                                             "would_restart",
+                                             "would_escalate"))),
         }
 
         if action in ("restart", "recycle", "escalate", "would_restart", "would_recycle", "would_escalate"):

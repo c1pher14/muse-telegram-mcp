@@ -240,7 +240,13 @@ class Fix5InstrumentationAndRollout(unittest.TestCase):
             r2 = w.run_once(cfg, now=NOW + 60, restart_fn=restart,
                             fetch_fn=fetch)
             self.assertEqual(r1[0]["action"], "none")
+            # Round 13 transient/sustained semantics: first failure is
+            # a transient candidate, second consecutive is sustained.
+            self.assertTrue(r1[0]["transient"])
+            self.assertFalse(r1[0]["sustained"])
             self.assertEqual(r2[0]["action"], "would_restart")
+            self.assertFalse(r2[0]["transient"])
+            self.assertTrue(r2[0]["sustained"])
             self.assertEqual(calls, [])  # dry-run never restarts
             hist = [json.loads(x) for x in
                     open(cfg["history_file"]).read().splitlines()]
