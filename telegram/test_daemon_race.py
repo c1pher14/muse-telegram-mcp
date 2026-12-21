@@ -195,3 +195,31 @@ class TestRelayUntrustedSingleton(unittest.TestCase):
             d.relay_muse_deltas(state)
         self.assertEqual(sent, [])
         self.assertTrue(state.get("relay_forwarded"))
+
+
+class TestTypingHeartbeat(unittest.TestCase):
+    def test_wedged_turn_typing_stops(self):
+        calls = []
+        with patch.object(d, "tg_call",
+                          lambda m, p, timeout=0: calls.append(p)):
+            hb = d.TypingHeartbeat(7, refresh_s=0.05, stale_s=0.12).start()
+            time.sleep(0.35)  # no heartbeats: wedged
+            count = len(calls)
+            time.sleep(0.2)
+            hb.stop()
+        self.assertGreaterEqual(count, 1)
+        self.assertEqual(len(calls), count)
+
+    def test_heartbeat_keeps_typing_then_stop(self):
+        calls = []
+        with patch.object(d, "tg_call",
+                          lambda m, p, timeout=0: calls.append(p)):
+            hb = d.TypingHeartbeat(7, refresh_s=0.05, stale_s=0.3).start()
+            for _ in range(6):
+                hb.heartbeat()
+                time.sleep(0.05)
+            hb.stop()
+            count = len(calls)
+            time.sleep(0.15)
+        self.assertGreaterEqual(count, 3)
+        self.assertEqual(len(calls), count)

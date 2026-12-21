@@ -520,24 +520,15 @@ class NativeIntake:
         reply: Optional[str] = None
         state = "unknown"
 
-        # Fire typing immediately at start, then every ~4s.
-        last_typing = publish_at - 4.0
-        if typing_cb is not None:
-            try:
-                typing_cb()
-            except Exception:
-                pass
-            last_typing = self._clock()
+        # Honest typing: none while queued/unclaimed. Typing starts
+        # only when the bot has actually claimed the task (first
+        # working/claim/turn-start evidence) and refreshes ~4s while
+        # polls keep proving the turn alive. Wedged/dead polls stop
+        # the refresh; terminal state ends it immediately.
+        last_typing = None
 
         while True:
             now = self._clock()
-            if now - last_typing >= 4.0:
-                try:
-                    if typing_cb is not None:
-                        typing_cb()
-                except Exception:
-                    pass
-                last_typing = now
 
             state, reply, stages = self.fetch_reply_staged(task_id)
             for key in ("claim_at", "turn_start_at", "reply_at"):
@@ -545,6 +536,19 @@ class NativeIntake:
                     record[key] = stages[key]
             if state == "working" and record["first_working_at"] is None:
                 record["first_working_at"] = self._clock()
+            claimed = (
+                state == "working"
+                or record["first_working_at"] is not None
+                or record["claim_at"] is not None
+                or record["turn_start_at"] is not None)
+            if (claimed and typing_cb is not None
+                    and state not in {"completed", "failed", "canceled"}
+                    and (last_typing is None or now - last_typing >= 4.0)):
+                try:
+                    typing_cb()
+                except Exception:
+                    pass
+                last_typing = now
             if state in {"completed", "failed", "canceled"}:
                 break
             if now >= deadline:

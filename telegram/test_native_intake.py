@@ -137,7 +137,8 @@ class TestNativeIntake(unittest.TestCase):
         self.assertEqual(result["reply"], "hi there")
         self.assertEqual(result["reason"], "native-reply")
         self.assertTrue(intake.was_delivered("t-1"))
-        self.assertGreaterEqual(len(typing_calls), 1)
+        # Completed before any claim was observed: no typing ever fired.
+        self.assertEqual(len(typing_calls), 0)
 
     def test_already_delivered_does_not_publish(self):
         published = []
@@ -329,3 +330,26 @@ class TestNativeIntake(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestHonestTyping(unittest.TestCase):
+    def test_queued_unclaimed_turn_never_types(self):
+        tmpdir = tempfile.mkdtemp()
+        cfg = NativeConfig(
+            native_intake=True, target_bot="target-bot", timeout_s=2,
+            poll_s=0.5, a2a_client="/bin/true", a2a_url="https://x",
+            key_file="/tmp/k", secret_file="/tmp/s",
+            state_file=os.path.join(tmpdir, "state.json"),
+            log_file=os.path.join(tmpdir, "log.jsonl"),
+            inprocess_get=False)
+        now = [1000.0]
+        def runner(cmd, **kwargs):
+            task = {"id": "t-1", "status": "submitted", "history": []}
+            return FakeProc(0, json.dumps(get_shape(task)))
+        intake = NativeIntake(cfg, runner=runner,
+                              clock=lambda: now[0],
+                              sleep=lambda x: now.__setitem__(0, now[0] + x))
+        typing_calls = []
+        intake.run("t-1", "prompt",
+                   typing_cb=lambda: typing_calls.append(True))
+        self.assertEqual(typing_calls, [])

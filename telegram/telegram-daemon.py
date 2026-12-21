@@ -898,6 +898,60 @@ def _muse_chat_unlocked(prompt, timeout=300, new_thread=False, chat=None, files=
     raise last_exc  # unreachable; keeps linters quiet
 
 
+class TypingHeartbeat:
+    """Honest typing indicator: refreshes only while the turn proves
+    it is alive via heartbeat(). Starts when the turn actually starts
+    (browser prompt submitted / native claim), never on receipt or
+    while queued. If heartbeats stop (wedged wait, dead turn), the
+    refresher exits and Telegram typing expires on its own (~5s).
+    stop() on reply/failure/timeout ends refresh immediately."""
+
+    def __init__(self, chat_id, refresh_s=4.0, stale_s=30.0):
+        self.chat_id = chat_id
+        self.refresh_s = refresh_s
+        self.stale_s = stale_s
+        self._stop = threading.Event()
+        self._last_beat = 0.0
+        self._thread = None
+        self._lock = threading.Lock()
+
+    def _send(self):
+        try:
+            tg_call("sendChatAction",
+                    {"chat_id": self.chat_id, "action": "typing"},
+                    timeout=15)
+        except Exception:
+            pass
+
+    def start(self):
+        if self.chat_id is None:
+            return self
+        with self._lock:
+            self._last_beat = time.time()
+        self._send()
+        self._thread = threading.Thread(
+            target=self._run, name="typing-heartbeat", daemon=True)
+        self._thread.start()
+        return self
+
+    def heartbeat(self):
+        with self._lock:
+            self._last_beat = time.time()
+
+    def alive(self):
+        with self._lock:
+            return (time.time() - self._last_beat) <= self.stale_s
+
+    def _run(self):
+        while not self._stop.wait(self.refresh_s):
+            if not self.alive():
+                return
+            self._send()
+
+    def stop(self):
+        self._stop.set()
+
+
 def muse_chat(prompt, timeout=300, new_thread=False, chat=None, files=None, state=None, retries=2):
     """Run one Muse turn at a time through the single shared browser."""
     with _MUSE_TURN_LOCK:
@@ -1044,7 +1098,21 @@ def _muse_turn_bubbles_unlocked(prompt, new_thread=False, chat=None, files=None,
         raise RuntimeError("prompt was not submitted — the composer never took the text")
     started = time.time()
     noted = False
+    # Typing starts only now: prompt submitted, turn actually running.
+    typing = TypingHeartbeat(chat_id).start()
+    try:
+        return _muse_wait_loop(prompt, send, thread_url, started,
+                               state, chat_id, budget_s, turn_token,
+                               typing)
+    finally:
+        typing.stop()
+
+
+def _muse_wait_loop(prompt, send, thread_url, started, state, chat_id,
+                    budget_s, turn_token, typing):
+    noted = False
     while True:
+        typing.heartbeat()
         try:
             r = muse_wait(timeout_sec=_LONG_TURN_POLL_S)
         except Exception as e:
@@ -3737,10 +3805,6 @@ def main():
                     voice_started = time.time()
                     log.info("Voice note in chat %s, transcribing...", chat_id)
                     try:
-                        tg_call("sendChatAction", {"chat_id": chat_id, "action": "typing"}, timeout=15)
-                    except Exception:
-                        pass
-                    try:
                         transcript = transcribe_voice(file_id)
                     except Exception as e:
                         log.error("transcription failed: %s", e)
@@ -3820,10 +3884,6 @@ def main():
                     chat_id, prompt, files, message_id = data
                     media_started = time.time()
                     log.info("Media (%d files) in chat %s", len(files), chat_id)
-                    try:
-                        tg_call("sendChatAction", {"chat_id": chat_id, "action": "typing"}, timeout=15)
-                    except Exception:
-                        pass
                     local_paths = []
                     muse_ok = False
                     # Round 4: per-turn token, as in the voice path
@@ -3930,19 +3990,21 @@ def main():
                 received_at = _batch_received_at
                 ack_at = 0.0
                 try:
+                    # Receipt ack only. No typing here: the turn may
+                    # still be queued behind another turn, and typing
+                    # must mean the bot is actually working.
                     ack = (
-                        "Got it. I’m handling this now."
+                        "Got it."
                         if len(prompts) == 1
-                        else f"Got it. I’m bundling {len(prompts)} queued messages into one turn."
+                        else f"Got it. Bundling {len(prompts)} queued messages into one turn."
                     )
                     send_reply(chat_id, ack, notify=False)
                     ack_at = time.time()
                     _timing("telegram_recv", message_id, at=received_at)
                     _timing("daemon_ack", message_id, at=ack_at,
                             batched=len(prompts))
-                    tg_call("sendChatAction", {"chat_id": chat_id, "action": "typing"}, timeout=15)
                 except Exception as e:
-                    log.warning("prompt acknowledgement/typing failed: %s", e)
+                    log.warning("prompt acknowledgement failed: %s", e)
                 with _STATE_LOCK:
                     turn_entry = _chat_thread_entry(state, chat_id)
                     new_thread = turn_entry.get("new_thread", False)
