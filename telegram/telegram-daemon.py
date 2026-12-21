@@ -226,20 +226,77 @@ TIMING_FILE = os.environ.get(
                  "timings.jsonl"))
 
 
-def _timing(stage, message_id=None, **kw):
+_TIMING_LOCK = threading.Lock()
+
+
+def _timing(stage, message_id=None, at=None, **kw):
     """Append one per-message stage timestamp as JSONL (fix 5).
 
-    Stages: telegram_recv, daemon_ack, shim_start, composer_ready,
-    prompt_sent, first_delta, reply_complete, telegram_sent,
-    restart, watchdog. Never raises; no message text is recorded."""
+    Stages: telegram_recv, ack_sent, ack_failed, daemon_ack (alias of
+    ack_sent), reply_sent, reply_failed, telegram_sent (alias of
+    reply_sent), native_stages, race_result, shim_start,
+    composer_ready, prompt_sent, first_delta, reply_complete, restart,
+    watchdog. Never raises; no message text is recorded.
+
+    ts/at are the EVENT time (when the stage actually happened, e.g.
+    ack message accepted by Telegram), not the write time: pass at=
+    when the event predates this call. wts is the write time. Legacy
+    rows (pre-round-6) have ts=write time and at=event time, and their
+    daemon_ack was emitted without verifying the ack send succeeded,
+    so legacy recv->ack samples are invalid for latency gates; only
+    ack_sent/reply_sent rows are verified user-visible stages."""
     try:
-        rec = {"ts": time.time(), "stage": stage,
+        now = time.time()
+        event = at if isinstance(at, (int, float)) and at > 0 else now
+        rec = {"ts": event, "at": event, "wts": now, "stage": stage,
                "message_id": message_id}
         rec.update(kw)
-        with open(TIMING_FILE, "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec) + "\n")
+        line = json.dumps(rec) + "\n"
+        with _TIMING_LOCK:
+            with open(TIMING_FILE, "a", encoding="utf-8") as f:
+                f.write(line)
     except Exception:
         pass
+
+
+def _send_ack(chat_id, message_id, prompts_count, received_at,
+              msg_date=None):
+    """Send the receipt ack and record verified ack timing stages.
+
+    Emits telegram_recv (event time = batch arrival) before the send
+    attempt, then ack_sent + daemon_ack alias ONLY if Telegram
+    accepted the ack message; ack_failed otherwise. Returns the
+    ack-sent epoch, or 0.0 when the ack did not go out. Receipt ack
+    only, no typing: the turn may still be queued behind another
+    turn, and typing must mean the bot is actually working."""
+    extra = {}
+    if isinstance(msg_date, (int, float)) and msg_date > 0:
+        # Telegram server receipt time (1s resolution); informational,
+        # received_at stays the gate start (batch arrival at daemon).
+        extra["msg_date"] = msg_date
+    _timing("telegram_recv", message_id, at=received_at,
+            chat_id=chat_id, **extra)
+    ack = ("Got it." if prompts_count == 1 else
+           f"Got it. Bundling {prompts_count} queued messages into one turn.")
+    try:
+        sent = send_reply(chat_id, ack, notify=False)
+    except Exception as e:
+        log.warning("prompt acknowledgement failed: %s", e)
+        _timing("ack_failed", message_id, chat_id=chat_id,
+                batched=prompts_count, reason="exception")
+        return 0.0
+    if not sent:
+        log.warning("prompt acknowledgement send failed in chat %s", chat_id)
+        _timing("ack_failed", message_id, chat_id=chat_id,
+                batched=prompts_count, reason="send_failed")
+        return 0.0
+    ack_at = time.time()
+    _timing("ack_sent", message_id, at=ack_at, chat_id=chat_id,
+            batched=prompts_count)
+    # Alias for watchdog/duplicate-check consumers keyed on daemon_ack.
+    _timing("daemon_ack", message_id, at=ack_at, chat_id=chat_id,
+            batched=prompts_count, sent=True)
+    return ack_at
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "tiny")
 SPEAK_SCRIPT = os.environ.get(
     "SPEAK_SCRIPT",
@@ -589,25 +646,37 @@ MINIAPP_BASE_URL = os.environ.get("MINIAPP_BASE_URL", "")
 
 
 def _load_bots():
-    """Bot registry from BOTS_JSON (env var): JSON mapping slug ->
-    {"display_name": ..., "shim_url": ..., "username": ...}.
-    Defaults to a single example bot; configure your own bots here.
+    """Canonical bot registry (mcp/bots_registry.py, imported via
+    MCP_DIR like shim_decide): BOTS_JSON inline, else BOTS_JSON_FILE.
+    One schema for every consumer (mcp/bots.example.json); the daemon's
+    old shim_url-only shape and the other legacy shapes are normalized.
+    Defaults to a single example bot; configure your own bots there.
     """
-    raw = os.environ.get("BOTS_JSON", "")
-    if raw:
-        try:
-            parsed = json.loads(raw)
-            if isinstance(parsed, dict) and parsed:
-                return parsed
-        except Exception as e:
-            log.warning("BOTS_JSON is not valid JSON, using example bot: %s", e)
-    return {
+    default = {
         "example-bot": {
             "display_name": "Example Bot",
             "shim_url": "http://127.0.0.1:8788",
             "username": "examplebot",
         }
     }
+    try:
+        import bots_registry
+        return bots_registry.load_bots(default=default)
+    except Exception as e:
+        # A deployment whose MCP_DIR copy predates bots_registry.py must
+        # keep running on the old parse rather than refuse to start.
+        log.warning("bots_registry unavailable (%s); legacy BOTS_JSON "
+                    "parse, copy mcp/bots_registry.py into MCP_DIR", e)
+    raw = os.environ.get("BOTS_JSON", "")
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict) and parsed:
+                return {k: v for k, v in parsed.items()
+                        if not str(k).startswith("_")} or default
+        except Exception as e:
+            log.warning("BOTS_JSON is not valid JSON, using example bot: %s", e)
+    return default
 
 
 BOTS = _load_bots()
@@ -2309,12 +2378,14 @@ def send_muse_reply(chat_id, reply, message_id=None):
     return reply
 
 
-def send_muse_bubbles(chat_id, bubbles, message_id=None):
+def send_muse_bubbles(chat_id, bubbles, message_id=None, sent_at_out=None):
     """Send every reply bubble as its own Telegram message, in order.
 
     Returns the list of texts actually delivered. Empty/whitespace-only
     bubbles are dropped before sending, so the returned list may be shorter
-    than the input list.
+    than the input list. If sent_at_out is a list, the epoch when each
+    delivered bubble was accepted by Telegram is appended to it, so
+    sent_at_out[0] is the first user-visible reply time.
     """
     texts = [str(b or "").strip() for b in (bubbles or []) if str(b or "").strip()]
     sent = []
@@ -2324,6 +2395,8 @@ def send_muse_bubbles(chat_id, bubbles, message_id=None):
                       reply_to_message_id=message_id if i == 0 else None):
             sent.append(text)
             sent_indexes.add(i)
+            if sent_at_out is not None:
+                sent_at_out.append(time.time())
     if len(sent) != len(texts):
         lost = [i for i in range(len(texts)) if i not in sent_indexes]
         log.warning("chat %s: sent %d of %d bubbles; lost indexes %s", chat_id, len(sent), len(texts), lost)
@@ -3688,11 +3761,29 @@ def process_text_turn(chat_id, prompt, message_id, batch_offset, prompts,
                         nat["intake"].mark_delivered(nat["task_id"])
                     except Exception:
                         log.exception("native intake: mark_delivered failed")
+    reply_at = 0.0
     try:
-        delivered = send_muse_bubbles(chat_id, bubbles, message_id)
-        if delivered:
-            _timing("telegram_sent", message_id,
-                    native_path=native_path)
+        sent_at = []
+        delivered = send_muse_bubbles(chat_id, bubbles, message_id,
+                                      sent_at_out=sent_at)
+        bubbles_total = len([b for b in bubbles if str(b or "").strip()])
+        if delivered and sent_at:
+            # reply_sent = first bubble accepted by Telegram (first
+            # user-visible reply), not after later bubbles/voice/media.
+            reply_at = sent_at[0]
+            _timing("reply_sent", message_id, at=reply_at,
+                    chat_id=chat_id, native_path=native_path,
+                    bubbles_delivered=len(delivered),
+                    bubbles_total=bubbles_total,
+                    partial=len(delivered) < bubbles_total,
+                    last_sent_at=sent_at[-1])
+            # Alias for watchdog consumers keyed on telegram_sent.
+            _timing("telegram_sent", message_id, at=reply_at,
+                    chat_id=chat_id, native_path=native_path)
+        elif bubbles_total:
+            _timing("reply_failed", message_id, chat_id=chat_id,
+                    native_path=native_path,
+                    bubbles_delivered=0, bubbles_total=bubbles_total)
         reply = "\n\n".join(delivered)
         _suppress_relay_replies(state, delivered)
         if delivered and len(delivered) == len([b for b in bubbles if str(b or "").strip()]):
@@ -3727,7 +3818,9 @@ def process_text_turn(chat_id, prompt, message_id, batch_offset, prompts,
                         chat_id)
         latency = ""
         if received_at:
-            done_at = time.time()
+            # ack->reply ends at first reply bubble sent, not after
+            # voice/media/approval-note sends below the reply.
+            done_at = reply_at or time.time()
             latency = (" recv->ack %.1fs ack->reply %.1fs total %.1fs"
                        % (max(0.0, ack_at - received_at) if ack_at else -1.0,
                           max(0.0, done_at - ack_at) if ack_at else -1.0,
@@ -4156,23 +4249,12 @@ def main():
                         len(prompts), chat_id,
                     )
                 received_at = _batch_received_at
-                ack_at = 0.0
-                try:
-                    # Receipt ack only. No typing here: the turn may
-                    # still be queued behind another turn, and typing
-                    # must mean the bot is actually working.
-                    ack = (
-                        "Got it."
-                        if len(prompts) == 1
-                        else f"Got it. Bundling {len(prompts)} queued messages into one turn."
-                    )
-                    send_reply(chat_id, ack, notify=False)
-                    ack_at = time.time()
-                    _timing("telegram_recv", message_id, at=received_at)
-                    _timing("daemon_ack", message_id, at=ack_at,
-                            batched=len(prompts))
-                except Exception as e:
-                    log.warning("prompt acknowledgement failed: %s", e)
+                # Verified ack: ack_sent stage only if Telegram
+                # accepted the ack (see _send_ack). ack_at=0.0 on
+                # failure, which journal latency renders as -1.0s.
+                ack_at = _send_ack(
+                    chat_id, message_id, len(prompts), received_at,
+                    msg_date=inbound_message.get("date"))
                 with _STATE_LOCK:
                     turn_entry = _chat_thread_entry(state, chat_id, _route_meta(update))
                     new_thread = turn_entry.get("new_thread", False)

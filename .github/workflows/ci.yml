@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  node:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Syntax-check sources
+        run: |
+          for f in *.mjs telegram/*.mjs mcp/tg_miniapp/app.js; do
+            node --check "$f" || exit 1
+          done
+      - name: Headless Node suites
+        run: |
+          for t in test_*.mjs examples/*.test.mjs; do
+            echo "== $t"
+            node "$t" || exit 1
+          done
+
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # Suites stub faster-whisper / nats-py; pytest is only for the
+      # one pytest-style suite (watchdog/test_native_watchdog.py).
+      - run: pip install pytest
+      - name: Syntax-check sources
+        run: |
+          python3 -m compileall -q mcp telegram watchdog tools deploy
+      - name: Headless Python suites (unittest)
+        run: |
+          for t in mcp/test_*.py telegram/test_*.py \
+                   watchdog/test_browser_mcp_watchdog.py \
+                   watchdog/tests/test_*.py \
+                   tools/fleet-usage/test_*.py; do
+            echo "== $t"
+            python3 -m unittest discover \
+              -s "$(dirname "$t")" -p "$(basename "$t")" || exit 1
+          done
+      - name: Headless Python suites (pytest)
+        run: python3 -m pytest watchdog/test_native_watchdog.py -q

@@ -32,9 +32,14 @@ hardcoded:
 
 - `OWNER_CHAT_ID` (required, no default) — the owner's Telegram chat ID
   the watchdog DMs when a bot is blocked.
-- `BOTS_JSON` — JSON map of the bots to watch:
-  `{"<bot-id>": {"port": <shim port>, "name": "<display name>"}, ...}`.
+- `BOTS_JSON` / `BOTS_JSON_FILE` — the canonical bot registry
+  (`mcp/bots.example.json`): `{"<bot-id>": {"display_name": ...,
+  "shim_port": <shim port>, ...}, ...}` — the same value every other
+  consumer reads. This watchdog's legacy `{"port": ..., "name": ...}`
+  entries still parse (normalized by `mcp/bots_registry.py`; point
+  `SHIM_DECIDE_DIR` or `MCP_DIR` at the directory holding it).
   Defaults to a single example bot (`example-bot`, port 8791).
+  A registry entry with no shim port is skipped, not fatal.
 - `BOT_TOKEN_FILE` — file holding the watchdog bot's Telegram token
   (no default; without it the watch runs and probes but cannot DM).
 - `SEND_APPROVE_SCRIPT` — approve-button helper script (no default;

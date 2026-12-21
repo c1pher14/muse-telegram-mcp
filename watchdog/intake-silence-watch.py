@@ -103,11 +103,39 @@ def nats_connect_kwargs():
 
 
 STREAM = os.environ.get("NATS_STREAM", "fleet")
-# Bots to watch, as a JSON list of bot ids. Defaults to one example bot.
+# Bots to watch: slugs from the canonical registry (mcp/bots.example.json)
+# via BOTS_JSON / BOTS_JSON_FILE, normalized by mcp/bots_registry.py
+# (found via MCP_DIR / SHIM_DECIDE_DIR, or ../mcp in a checkout). This
+# watchdog's legacy bare list ["<bot-id>", ...] still parses, as do the
+# other legacy shapes. Defaults to one example bot.
+for _cand in (os.environ.get("MCP_DIR"),
+              os.environ.get("SHIM_DECIDE_DIR"),
+              os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           "..", "mcp")):
+    if _cand and _cand not in sys.path:
+        sys.path.insert(0, _cand)
 try:
-    BOTS = json.loads(os.environ.get("BOTS_JSON") or '["example-bot"]')
-except Exception:
-    BOTS = ["example-bot"]
+    import bots_registry
+    BOTS = list(bots_registry.load_bots(default=["example-bot"]))
+except Exception:  # pragma: no cover - standalone copy, legacy parse
+    try:
+        _raw = json.loads(os.environ.get("BOTS_JSON") or '["example-bot"]')
+    except Exception:
+        _raw = ["example-bot"]
+    if isinstance(_raw, dict):
+        _inner = _raw.get("bots")
+        if isinstance(_inner, (dict, list)) and not [
+                k for k in _raw
+                if k != "bots" and not str(k).startswith("_")]:
+            _raw = _inner
+    if isinstance(_raw, dict):
+        BOTS = [k for k in _raw if not str(k).startswith("_")]
+    elif isinstance(_raw, list):
+        BOTS = [b for b in _raw if isinstance(b, str) and b.strip()]
+    else:
+        BOTS = []
+    if not BOTS:
+        BOTS = ["example-bot"]
 # Bots whose authoritative intake is HTTPS push, not NATS (comma list
 # in PUSH_INTAKE_BOTS): their stale NATS consumers climbing num_pending
 # is expected, not silence, so NATS signals are skipped for them; the

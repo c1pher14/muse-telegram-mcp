@@ -66,31 +66,8 @@ def _load_bots():
     example-bot default here — a fill must never go to a placeholder
     instance.
     """
-    data = None
-    raw = os.environ.get("BOTS_JSON")
-    if raw:
-        try:
-            data = json.loads(raw)
-        except Exception:
-            data = None
-    if data is None:
-        path = os.environ.get("BOTS_JSON_FILE")
-        if path:
-            try:
-                with open(path, "r") as fh:
-                    data = json.load(fh)
-            except Exception:
-                data = None
-    if not isinstance(data, dict):
-        return {}
-    out = {}
-    for slug, entry in data.items():
-        if not isinstance(slug, str) or not slug.strip():
-            continue
-        if not isinstance(entry, dict):
-            entry = {}
-        out[slug.strip()] = entry
-    return out
+    import bots_registry
+    return bots_registry.load_bots()
 
 
 # Bot registry (slug -> {"display_name", "shim_port", ...}), from

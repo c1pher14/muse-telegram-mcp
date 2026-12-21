@@ -7,6 +7,7 @@ nothing, and a native reply never also runs the browser turn.
 """
 import importlib.util
 import os
+import time
 import unittest
 
 os.environ.setdefault("OWNER_ID", "1")
@@ -52,8 +53,12 @@ class TestRedelivery(unittest.TestCase):
                      "maybe_send_new_media", "maybe_send_voice",
                      "check_approval_note", "_native_attempt"):
             self._orig[name] = getattr(daemon, name)
-        daemon.send_muse_bubbles = (
-            lambda cid, bubbles, mid: self.sent.extend(bubbles) or list(bubbles))
+        def _bubbles(cid, bubbles, mid, sent_at_out=None):
+            if sent_at_out is not None:
+                sent_at_out.extend([time.time()] * len(bubbles))
+            self.sent.extend(bubbles)
+            return list(bubbles)
+        daemon.send_muse_bubbles = _bubbles
         daemon.maybe_send_new_media = lambda *a, **k: None
         daemon.maybe_send_voice = lambda *a, **k: None
         daemon.check_approval_note = lambda *a, **k: None

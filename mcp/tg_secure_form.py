@@ -73,42 +73,15 @@ LEGACY_STATUS_FILE = os.path.join(BASE_DIR, "status.json")
 
 
 def _load_bots():
-    """Load the bot registry from BOTS_JSON (a JSON string) or
-    BOTS_JSON_FILE (path to a JSON file, e.g. mcp/bots.example.json).
+    """Load the canonical bot registry (bots_registry.py): BOTS_JSON
+    inline, else BOTS_JSON_FILE. Legacy consumer shapes are normalized
+    to the one schema in mcp/bots.example.json.
 
-    Returns {slug: {"display_name": ..., "shim_port": int, ...}}.
     With neither set (or on an unreadable value), defaults to a single
     example bot so the module stays importable without configuration.
     """
-    data = None
-    raw = os.environ.get("BOTS_JSON")
-    if raw:
-        try:
-            data = json.loads(raw)
-        except Exception:
-            data = None
-    if data is None:
-        path = os.environ.get("BOTS_JSON_FILE")
-        if path:
-            try:
-                with open(path, "r") as fh:
-                    data = json.load(fh)
-            except Exception:
-                data = None
-    if not isinstance(data, dict) or not data:
-        data = None
-    if data is None:
-        return {"example-bot": {"display_name": "Example Bot",
-                                "shim_port": 8791}}
-    out = {}
-    for slug, entry in data.items():
-        if not isinstance(slug, str) or not slug.strip():
-            continue
-        if not isinstance(entry, dict):
-            entry = {}
-        out[slug.strip()] = entry
-    return out or {"example-bot": {"display_name": "Example Bot",
-                                   "shim_port": 8791}}
+    import bots_registry
+    return bots_registry.load_bots(default=bots_registry.EXAMPLE_BOTS)
 
 
 # Bot registry (slug -> {"display_name", "shim_port", ...}), from

@@ -87,8 +87,12 @@ class TestRaceThroughProcessTextTurn(unittest.TestCase):
             "send_muse_bubbles", "muse_turn_bubbles", "_native_attempt",
             "maybe_send_new_media", "maybe_send_voice",
             "check_approval_note", "_native_race_enabled")}
-        d.send_muse_bubbles = lambda cid, bubbles, mid: (
-            self.sent.extend(bubbles) or list(bubbles))
+        def _bubbles(cid, bubbles, mid, sent_at_out=None):
+            if sent_at_out is not None:
+                sent_at_out.extend([time.time()] * len(bubbles))
+            self.sent.extend(bubbles)
+            return list(bubbles)
+        d.send_muse_bubbles = _bubbles
         d.maybe_send_new_media = lambda *a, **k: None
         d.maybe_send_voice = lambda *a, **k: None
         d.check_approval_note = lambda *a, **k: None

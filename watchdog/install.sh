@@ -8,6 +8,9 @@
 #     (optional always-allow auto-approve import; the watch still notifies
 #     without it, and shim_decide.py is stdlib-only so a single-file copy
 #     is a complete restore)
+#   mcp/bots_registry.py -> $MCP_DIR/ (canonical BOTS_JSON normalization;
+#     stdlib-only, single-file copy; without it the watch falls back to
+#     a minimal legacy parse)
 # Then daemon-reload, enable --now the timer, and run one manual pass.
 #
 # Usage (on the server, as a user with passwordless sudo):
@@ -69,6 +72,12 @@ python3 -m py_compile "$REPO_ROOT/watchdog/approval-block-watch.py" \
 cp "$REPO_ROOT/watchdog/approval-block-watch.py" \
   "$WATCH_DIR/approval-block-watch.py"
 chmod 700 "$WATCH_DIR/approval-block-watch.py"
+
+if [ -f "$REPO_ROOT/mcp/bots_registry.py" ]; then
+  cp "$REPO_ROOT/mcp/bots_registry.py" "$MCP_DIR/bots_registry.py"
+  chmod 644 "$MCP_DIR/bots_registry.py"
+  echo "install.sh: restored bots_registry.py (canonical BOTS_JSON)"
+fi
 
 if [ -f "$REPO_ROOT/mcp/shim_decide.py" ]; then
   cp "$REPO_ROOT/mcp/shim_decide.py" "$MCP_DIR/shim_decide.py"

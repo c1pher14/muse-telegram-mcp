@@ -1,0 +1,23 @@
+# Mini App / Web App host (deploy/miniapp_host.py), loopback only.
+# Telegram requires the public URL to be HTTPS: put the reverse proxy
+# from deploy/README.md in front of 127.0.0.1:8443, never expose this
+# port directly. --workers 1 is required (tg_stream registry is
+# in-process). Replace /opt/muse-telegram-mcp and User= to match.
+[Unit]
+Description=Telegram Mini App host (loopback, behind HTTPS proxy)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=muse
+WorkingDirectory=/opt/muse-telegram-mcp
+EnvironmentFile=/opt/muse-telegram-mcp/miniapp.env
+ExecStart=/usr/bin/python3 -m uvicorn miniapp_host:app --app-dir /opt/muse-telegram-mcp/deploy --host 127.0.0.1 --port 8443 --workers 1
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

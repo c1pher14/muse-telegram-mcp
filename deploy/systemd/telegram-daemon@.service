@@ -1,0 +1,24 @@
+# Template unit: one Telegram daemon per bot. Instance name = bot slug.
+#   systemctl enable --now telegram-daemon@example-bot
+# Replace /opt/muse-telegram-mcp and User= with your install dir/user.
+# Per-bot settings (incl. the bot token, mode 0600) live in
+# bots/<slug>/daemon.env (see deploy/systemd/env/). The working
+# directory is the bot dir so state.json/status.json land per bot.
+[Unit]
+Description=Telegram daemon for bot %i
+After=network-online.target muse-mcp@%i.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=muse
+WorkingDirectory=/opt/muse-telegram-mcp/bots/%i
+EnvironmentFile=/opt/muse-telegram-mcp/bots/%i/daemon.env
+ExecStart=/usr/bin/python3 /opt/muse-telegram-mcp/telegram/telegram-daemon.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

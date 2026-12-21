@@ -409,7 +409,7 @@ async function loadBotNames() {
       const display = (typeof entry === "string")
         ? entry
         : (entry.display_name || entry.name || slug);
-      if (slug && display) names[slug] = String(display);
+      if (slug && slug.charAt(0) !== "_" && display) names[slug] = String(display);
     });
     if (Object.keys(names).length > 0) BOT_NAMES = names;
   } catch (e) { /* keep the default map */ }

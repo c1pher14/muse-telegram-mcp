@@ -1847,7 +1847,46 @@ class MuseDriver {
    * @returns {Promise<{file:string, bytes:number, voice:string, speed:number, mime:string, threadUrl:string, reply:string}>}
    */
   async generateSpeech(text, opts = {}) {
-    return this._serial(() => this._generateSpeech(text, opts))
+    // Cache hit + in-flight dedupe BEFORE _serial: a cached clip must not
+    // queue behind a 20-25s generation (or a chat turn), and identical
+    // concurrent requests share one generation. No browser work here, so
+    // the _serial invariant is untouched.
+    const hit = this._speechCacheHit(text, opts)
+    if (hit) return hit
+    const key = hit === null ? null : this._speechCacheKey(text, opts)
+    if (key && this._speechInFlight?.has(key)) return this._speechInFlight.get(key)
+    const run = this._serial(() => this._generateSpeech(text, opts))
+    if (key) {
+      ;(this._speechInFlight ??= new Map()).set(key, run)
+      run.finally(() => { if (this._speechInFlight.get(key) === run) this._speechInFlight.delete(key) })
+        .catch(() => {})
+    }
+    return run
+  }
+
+  _speechCacheKey(text, { voice = DEFAULT_VOICE, speed = DEFAULT_SPEED, outDir, clean = true } = {}) {
+    const cleanText = clean ? cleanForSpeech(text) : String(text || '').trim()
+    if (!cleanText) return null
+    const cacheDir = outDir || path.join(__dirname, 'speech')
+    const hash = createHash('sha256')
+      .update(`${voice}|${speed}|${cleanText}`, 'utf8').digest('hex').slice(0, 24)
+    return path.join(cacheDir, `tts-${hash}.mp3`)
+  }
+
+  _speechCacheHit(text, opts = {}) {
+    const cacheFile = this._speechCacheKey(text, opts)
+    if (!cacheFile) return null
+    try {
+      const st = fs.statSync(cacheFile)
+      if (st.size >= 1000) {
+        const { voice = DEFAULT_VOICE, speed = DEFAULT_SPEED } = opts
+        return { file: cacheFile, bytes: st.size,
+                 voice: String(voice || DEFAULT_VOICE),
+                 speed: Math.min(Math.max(Number(speed) || DEFAULT_SPEED, 1), 200),
+                 mime: 'audio/mpeg', threadUrl: '', reply: '', cached: true }
+      }
+    } catch { /* cache miss */ }
+    return false
   }
 
   async _generateSpeech(text, { voice = DEFAULT_VOICE, speed = DEFAULT_SPEED, timeoutMs = 180000, outDir, clean = true } = {}) {

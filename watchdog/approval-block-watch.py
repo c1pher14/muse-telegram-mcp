@@ -47,15 +47,44 @@ try:
 except Exception:  # pragma: no cover - auto-approve simply stays off
     shim_decide = None
 
-# Bots to watch, as JSON: {"<bot-id>": {"port": <shim port>,
-# "name": "<display name>"}, ...}. Set BOTS_JSON in the environment;
-# defaults to a single example bot.
+# Bots to watch: the canonical registry (mcp/bots.example.json) via
+# BOTS_JSON / BOTS_JSON_FILE, normalized by mcp/bots_registry.py. This
+# watchdog's legacy {"<bot-id>": {"port": ..., "name": ...}} shape still
+# parses. bots_registry is found via SHIM_DECIDE_DIR (the same dir the
+# installer copies shim_decide.py to), MCP_DIR, or ../mcp in a checkout;
+# without it, a minimal legacy parse keeps the watch running.
+# Defaults to a single example bot.
+for _cand in (os.environ.get("MCP_DIR"),
+              os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           "..", "mcp")):
+    if _cand and _cand not in sys.path:
+        sys.path.insert(0, _cand)
 try:
-    BOTS = json.loads(os.environ.get("BOTS_JSON") or "{}") or None
-except Exception:
-    BOTS = None
-if not BOTS:
-    BOTS = {"example-bot": {"port": 8791, "name": "Bot"}}
+    import bots_registry
+    BOTS = bots_registry.load_bots(
+        default={"example-bot": {"port": 8791, "name": "Bot"}})
+except Exception:  # pragma: no cover - standalone copy, legacy parse
+    try:
+        _raw = json.loads(os.environ.get("BOTS_JSON") or "{}")
+    except Exception:
+        _raw = None
+    BOTS = {}
+    if isinstance(_raw, dict):
+        for _slug, _entry in _raw.items():
+            if str(_slug).startswith("_") or not isinstance(_entry, dict):
+                continue
+            _port = _entry.get("shim_port") or _entry.get("port")
+            BOTS[_slug] = {
+                "shim_port": _port, "port": _port,
+                "display_name": _entry.get("display_name")
+                or _entry.get("name") or _slug,
+                "name": _entry.get("display_name")
+                or _entry.get("name") or _slug,
+            }
+    if not BOTS:
+        BOTS = {"example-bot": {"port": 8791, "name": "Bot",
+                                "shim_port": 8791,
+                                "display_name": "Bot"}}
 
 STATE_FILE = os.environ.get(
     "APPROVAL_BLOCK_STATE_FILE", "approval-block-state.json")
@@ -231,7 +260,13 @@ def main():
 
     for bot, info in BOTS.items():
         key = bot
-        status, approval = probe_approval(info["port"])
+        port = info.get("shim_port") or info.get("port")
+        if not port:
+            # Canonical registry entry without a shim: nothing to probe.
+            # (The old port lookup crashed the whole run here.)
+            print("%s has no shim_port in BOTS_JSON, skipping" % bot)
+            continue
+        status, approval = probe_approval(port)
         if status == "error":
             # Read failed (timeout / shim down): keep the throttle
             # record untouched — this is NOT 'no approval'. Skip the
@@ -268,16 +303,16 @@ def main():
                     # Details text for the match: the button list alone
                     # may hide the permission rows (see
                     # fetch_approval_details). One probe per bot per run.
-                    extra_labels = fetch_approval_details(info["port"])
+                    extra_labels = fetch_approval_details(port)
                     for _ in range(MAX_AUTO_PER_RUN):
-                        cur = get_pending_approval(info["port"])
+                        cur = get_pending_approval(port)
                         if cur is None:
                             break
                         decided, _k, _d, ainfo = shim_decide.maybe_auto_approve(
                             bot, cur,
                             lambda a, al: shim_decide.call_shim_decide(
                                 "http://127.0.0.1:%d/v1/muse/decide"
-                                % info["port"], a, al, timeout=60),
+                                % port, a, al, timeout=60),
                             extra_labels)
                         if not decided:
                             # A no-match mid-drain (seen live 2026-12-01
@@ -295,12 +330,12 @@ def main():
                             if (ainfo.get("reason") == "no-match"
                                     and not auto_fail):
                                 extra_labels = fetch_approval_details(
-                                    info["port"])
+                                    port)
                                 decided, _k, _d, ainfo = shim_decide.maybe_auto_approve(
                                     bot, cur,
                                     lambda a, al: shim_decide.call_shim_decide(
                                         "http://127.0.0.1:%d/v1/muse/decide"
-                                        % info["port"], a, al, timeout=60),
+                                        % port, a, al, timeout=60),
                                     extra_labels)
                                 if decided:
                                     auto_n += 1
@@ -341,7 +376,7 @@ def main():
                             "so I handled them and didn't bug you."
                             % (auto_n, task_txt))
                         rec0["auto_dm_sig"] = sig
-                    _st, approval = probe_approval(info["port"])
+                    _st, approval = probe_approval(port)
                     if _st == "error":
                         # Could not re-read after auto-approving: keep
                         # the record, skip notify this run.
@@ -387,7 +422,7 @@ def main():
             "Heads up — %s is blocked and can't answer your messages "
             "until you decide on this approval:\n\n%s\n\n"
             "I'm sending the approval button next — tap Approve or Deny "
-            "and it'll unblock." % (info["name"], short)
+            "and it'll unblock." % (info.get("display_name") or info.get("name") or bot, short)
         )
         ok_dm = send_owner_dm(dm)
         ok_btn = send_approve_button(bot, approval)

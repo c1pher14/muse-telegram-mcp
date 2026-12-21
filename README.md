@@ -243,7 +243,7 @@ Copy `.env.example` to `.env` and fill in your own values. Never commit the fill
 | --- | --- |
 | `TELEGRAM_BOT_TOKEN` | Telegram bot token from BotFather (one per bot) |
 | `OWNER_ID` | the owner's Telegram user ID — only this user may use the bot or submit secure forms |
-| `BOTS_JSON` | inline JSON object mapping bot slugs to {display_name, shim_port, token_file} (see `mcp/bots.example.json`) |
+| `BOTS_JSON` | canonical bot registry inline: slug -> {display_name, username, shim_port/shim_url, token_file, token_source} (see `mcp/bots.example.json`; legacy shapes normalized by `mcp/bots_registry.py`) |
 | `BOTS_JSON_FILE` | path to a JSON file with the same mapping (see `mcp/bots.example.json`) |
 | `MUSE_SHIM_URL` | base URL of this bot's shim (default `http://127.0.0.1:8787/v1`) |
 | `NATS_URL` | task-bus URL, if the task-review tools are used |
@@ -254,7 +254,13 @@ Copy `.env.example` to `.env` and fill in your own values. Never commit the fill
 | `MCP_DIR` | directory holding `mcp/shim_decide.py` (default: `../mcp` next to the daemon) |
 | `MUSE_IDLE_TIMEOUT` | `0` = warm standby, browser never idle-closes |
 | `MUSE_PREWARM` | `1` = launch browser at shim start, first turn skips cold-start |
-| `CHROME_PATH` | path to the Chrome executable |
+| `CHROME_PATH` | path to the Chrome executable (speak helper; driver uses `MUSE_EXECUTABLE_PATH`) |
+
+That is the quick-start subset. **Every** variable the code reads
+(103) is documented with purpose and default in
+[`ENVIRONMENT.md`](ENVIRONMENT.md). Server deployment — systemd
+template units, per-bot env files, and the Mini App HTTPS reverse
+proxy Telegram requires — is in [`deploy/README.md`](deploy/README.md).
 
 ---
 
@@ -262,15 +268,19 @@ Copy `.env.example` to `.env` and fill in your own values. Never commit the fill
 ### Tests
 
 ```sh
-npm install
-for t in test_*.mjs; do node "$t" || exit 1; done
-python3 -m unittest discover -s telegram -p 'test_*.py'
-for t in mcp/test_*.py watchdog/test_*.py watchdog/tests/test_*.py; do
+npm ci
+for t in test_*.mjs examples/*.test.mjs; do node "$t" || exit 1; done
+for t in mcp/test_*.py telegram/test_*.py \
+         watchdog/test_browser_mcp_watchdog.py watchdog/tests/test_*.py \
+         tools/fleet-usage/test_*.py; do
   python3 -m unittest discover -s "$(dirname "$t")" -p "$(basename "$t")" || exit 1
 done
+python3 -m pytest watchdog/test_native_watchdog.py -q   # the one pytest-style suite
 ```
 
-Python suites need `faster-whisper` + `numpy` + `ffmpeg` on PATH for voice paths and `nats-py` for intake paths; most tests stub those. Node suites need `npm install` first (playwright-core import).
+CI (`.github/workflows/ci.yml`) runs exactly these headless suites on
+push/PR. They stub `faster-whisper` and `nats-py`, so neither is
+needed to test; voice/intake paths need them at runtime.
 
 ## Public-repo standard
 

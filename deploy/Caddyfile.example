@@ -1,0 +1,16 @@
+# HTTPS reverse proxy for the Mini App host (deploy/miniapp_host.py on
+# 127.0.0.1:8443). Caddy obtains a public certificate automatically.
+# Telegram requires Mini App / web_app URLs to be public HTTPS with a
+# valid certificate. Only /tg-* paths are proxied; the shim ports are
+# never proxied (they have no auth). Replace the hostname.
+miniapp.example.com {
+	@tg path /tg-*
+	handle @tg {
+		reverse_proxy 127.0.0.1:8443 {
+			flush_interval -1
+		}
+	}
+	handle {
+		respond 404
+	}
+}

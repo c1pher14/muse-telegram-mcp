@@ -1,1 +1,8 @@
-{"_comment":"Example bot display-name map for the Mini App (app.js). The served /tg-app/bots.json endpoint returns the server-side BOTS_JSON registry in this same shape; this file documents the format for operators who serve the static bundle elsewhere. Copy to bots.json next to app.js and edit.","bots":{"example-bot":{"display_name":"Example Bot"}}}
+{
+  "_comment": "Served shape of GET /tg-app/bots.json: a {\"bots\": {...}} wrapper around display names from the canonical registry (mcp/bots.example.json). app.js also accepts the bare canonical registry and legacy name/string entries. This file only documents the format for operators who serve the static bundle elsewhere; normally configure BOTS_JSON / BOTS_JSON_FILE on the server instead of copying this file.",
+  "bots": {
+    "example-bot": {
+      "display_name": "Example Bot"
+    }
+  }
+}

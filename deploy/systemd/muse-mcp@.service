@@ -1,0 +1,24 @@
+# Template unit: one Muse shim per bot. Instance name = bot slug.
+#   systemctl enable --now muse-mcp@example-bot
+# Replace /opt/muse-telegram-mcp and User= with your install dir/user.
+# Per-bot settings live in bots/<slug>/shim.env (see deploy/systemd/env/).
+# The shim has no auth of its own: MUSE_SHIM_HOST must stay loopback.
+[Unit]
+Description=Muse shim for bot %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=muse
+WorkingDirectory=/opt/muse-telegram-mcp
+EnvironmentFile=/opt/muse-telegram-mcp/bots/%i/shim.env
+ExecStart=/usr/bin/node /opt/muse-telegram-mcp/muse-server.mjs --serve-only
+Restart=on-failure
+RestartSec=5
+# Chrome profile + login live under MUSE_PROFILE_DIR (per bot, in shim.env).
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

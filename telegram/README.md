@@ -10,9 +10,12 @@ per bot), independent of the Muse runtime.
   per-bot value comes from the environment (systemd template units
   `muse-mcp@.service` / `telegram-daemon@.service` + the per-bot env
   files under your install dir, e.g. `<install-dir>/bots/<name>/`).
-  Configure the bots it knows about with the `BOTS_JSON` env var
-  (JSON mapping bot slug -> display name / shim URL); it defaults to a
-  single example bot. The owner's Telegram user id comes from the
+  Configure the bots it knows about with the canonical registry:
+  `BOTS_JSON` inline or `BOTS_JSON_FILE` (schema in
+  `mcp/bots.example.json`, normalized by `mcp/bots_registry.py` — the
+  same value the mcp modules and watchdogs read; legacy shapes still
+  parse). It defaults to a single example bot. Deploy templates:
+  `deploy/`. The owner's Telegram user id comes from the
   `OWNER_ID` env var (required, no default). Handles text, voice notes
   (faster-whisper transcription), photos/documents, opt-in voice replies
   (via the fork's `/v1/muse/speech` endpoint, with `speak.mjs` as

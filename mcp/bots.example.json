@@ -1,8 +1,11 @@
 {
-  "_comment": "Canonical bot registry for the Telegram bridge (BOTS_JSON / BOTS_JSON_FILE). This is the single example file: copy it to bots.json next to the mcp modules and edit, or pass the same JSON via the BOTS_JSON environment variable (an inline JSON string). BOTS_JSON_FILE names the JSON file instead. Each bot needs a display_name and a loopback Muse shim port; token_file is optional and defaults to <BOT_TOKEN_DIR>/<slug>/token.env. A bot whose entry sets token_source to \"json\" reads its token from the JSON file named by the TOKEN_JSON_FILE environment variable instead.",
+  "_comment": "Canonical bot registry (BOTS_JSON / BOTS_JSON_FILE) \u2014 the ONE schema every consumer reads: the mcp modules, the telegram daemon, both watchdogs, and the Mini App. Copy to bots.json next to the mcp modules and edit, or pass the same JSON inline via BOTS_JSON; BOTS_JSON_FILE names the file instead. Only the slug is required. display_name: human label. username: Telegram username without @. shim_port / shim_url: this bot's loopback Muse shim \u2014 give either, the other is derived. token_file: optional, defaults to <BOT_TOKEN_DIR>/<slug>/token.env. token_source: \"env\" (default) or \"json\" (read the token from the file named by TOKEN_JSON_FILE). Legacy shapes still parse (daemon shim_url-only, watchdog {port, name}, a bare [\"slug\"] list, the Mini App {\"bots\": {...}} wrapper) and are normalized by mcp/bots_registry.py, but new config should use this shape. Keys starting with _ are comments, never bots.",
   "example-bot": {
     "display_name": "Example Bot",
     "shim_port": 8791,
-    "token_file": "./tokens/example-bot/token.env"
+    "shim_url": "http://127.0.0.1:8791",
+    "token_file": "./tokens/example-bot/token.env",
+    "token_source": "env",
+    "username": "examplebot"
   }
 }
