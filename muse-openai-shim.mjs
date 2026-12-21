@@ -846,6 +846,12 @@ export function startShim({ port = PORT, host = HOST } = {}) {
         return res.end(JSON.stringify({ ok: true, closed: true, ...r }))
       }
 
+      if (req.method === 'POST' && url === '/v1/muse/stop') {
+        const r = await driver.stopTurn()
+        res.writeHead(200, { 'Content-Type': 'application/json', ...CORS_HEADERS })
+        return res.end(JSON.stringify({ ok: true, ...r }))
+      }
+
       if (req.method === 'POST' && url === '/v1/chat/completions') {
         const raw = await readBody(req)
         let body

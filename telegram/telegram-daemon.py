@@ -545,6 +545,7 @@ HELP_TEXT = (
     "/open <name> [page] - open a Muse chat by name and show recent messages, 8 per page\n"
     "/read [page] - show the current Muse chat, 8 per page\n"
     "/status - check the Muse connection\n"
+    "/stop - stop the running turn\n"
     "/voice - toggle voice replies on/off (voice comes back as a voice message)\n"
     "/voice <name> - use a different voice and turn voice on\n"
     "/voice off - turn voice replies off\n"
@@ -612,6 +613,7 @@ BOT_COMMANDS = [
     {"command": "open", "description": "Open a Muse chat by name"},
     {"command": "read", "description": "Show recent messages of the current chat"},
     {"command": "status", "description": "Check the Muse connection"},
+    {"command": "stop", "description": "Stop the running turn"},
     {"command": "voice", "description": "Toggle voice replies on/off"},
     {"command": "voices", "description": "Search Muse's voice catalog"},
     {"command": "image", "description": "Generate an image with Muse"},
@@ -1158,18 +1160,320 @@ def _relay_pending_turn_matches(state, chat_id, turn_token):
     return True
 
 
-def muse_turn_bubbles(prompt, new_thread=False, chat=None, files=None, state=None, chat_id=None, budget_s=_LONG_TURN_BUDGET_S, turn_token=None, route_key=None):
+# --- Telegram streaming partial bubbles (round 8, A+ design) --------------
+# Env-gated TG_STREAM_BUBBLES=1, default off. Only real stable text is
+# shown: stable-prefix holdback across two wait bursts, monotonic freeze,
+# per-bubble messages, coalescing edit worker (429s never block the wait
+# loop), authoritative final overwrite. See findings round8-streaming.
+def _stream_bubbles_enabled():
+    return os.environ.get("TG_STREAM_BUBBLES", "").strip().lower() in (
+        "1", "true", "yes", "on")
+
+
+def _common_prefix(a, b):
+    n = min(len(a), len(b))
+    i = 0
+    while i < n and a[i] == b[i]:
+        i += 1
+    return a[:i]
+
+
+def _stable_shown(prev, cur, tail=120):
+    """Text safe to show: common prefix of two bursts minus a tail
+    holdback (final incomplete line or last `tail` chars, whichever
+    removes more), so tool-status / mid-rewrite text stays hidden."""
+    cp = _common_prefix(prev or "", cur or "")
+    if not cp:
+        return ""
+    cut = len(cp) - tail
+    nl = cp.rfind("\n")
+    if nl >= 0:
+        cut = min(cut, nl)
+    if cut <= 0:
+        return ""
+    return cp[:cut]
+
+
+def _retry_after_s(e):
+    m = re.search(r"retry_after\D{0,4}(\d+)", str(e))
+    return int(m.group(1)) if m else None
+
+
+class StreamedReply:
+    """One turn's streamed Telegram messages, keyed by bubble index."""
+
+    def __init__(self, chat_id, reply_to_message_id=None, state=None,
+                 turn_token=None, min_elapsed_s=8.0, min_chars=80,
+                 edit_interval_s=2.5, cap_chars=3900):
+        self.chat_id = chat_id
+        self.reply_to = reply_to_message_id
+        self.state = state
+        self.turn_token = turn_token
+        self.min_elapsed_s = float(os.environ.get(
+            "TG_STREAM_MIN_S", min_elapsed_s))
+        self.min_chars = int(os.environ.get(
+            "TG_STREAM_MIN_CHARS", min_chars))
+        self.edit_interval_s = float(os.environ.get(
+            "TG_STREAM_EDIT_INTERVAL_S", edit_interval_s))
+        self.cap_chars = cap_chars
+        self.msgs = {}       # idx -> {message_id, shown, final}
+        self.prev = {}       # idx -> last raw bubble text observed
+        self.paused = False  # approval pending: freeze edits
+        self.failed = False  # abandon streaming, final path reconciles
+        self.last_edit_at = 0.0
+        self._lock = threading.Lock()
+        self._cond = threading.Condition()
+        self._pending = {}   # message_id -> (text, final, idx)
+        self._worker = None
+        self._stop_worker = False
+
+    # -- persistence ---------------------------------------------------
+    def snapshot(self):
+        return [{"bubble_index": i, "message_id": m["message_id"],
+                 "shown_len": len(m["shown"]), "final": bool(m["final"])}
+                for i, m in sorted(self.msgs.items())]
+
+    def _persist(self):
+        if self.state is None:
+            return
+        try:
+            with _STATE_LOCK:
+                self.state["stream_turn"] = {
+                    "turn_token": self.turn_token,
+                    "chat_id": self.chat_id,
+                    "streamed": self.snapshot(),
+                }
+                save_state(self.state)
+        except Exception:
+            log.exception("stream: persist failed")
+
+    def has_messages(self):
+        return bool(self.msgs)
+
+    def actively_growing(self, now=None):
+        return bool(self.msgs) and (now or time.time()) - self.last_edit_at <= 15
+
+    # -- edit worker -----------------------------------------------------
+    def _ensure_worker(self):
+        if self._worker is None:
+            self._worker = threading.Thread(
+                target=self._edit_loop, name="stream-edit", daemon=True)
+            self._worker.start()
+
+    def _queue_edit(self, idx, text, final=False):
+        m = self.msgs.get(idx)
+        if not m:
+            return
+        with self._cond:
+            self._pending[m["message_id"]] = (text, final, idx)
+            self._cond.notify()
+        self._ensure_worker()
+
+    def _edit_loop(self):
+        last = 0.0
+        while True:
+            with self._cond:
+                while not self._pending and not self._stop_worker:
+                    self._cond.wait(timeout=30)
+                if self._stop_worker and not self._pending:
+                    return
+                items = list(self._pending.items())
+                self._pending.clear()
+            for message_id, (text, final, idx) in items:
+                wait = self.edit_interval_s - (time.time() - last)
+                if wait > 0 and not final:
+                    time.sleep(wait)
+                ok = self._edit_now(message_id, text)
+                last = time.time()
+                if ok:
+                    with self._lock:
+                        if idx in self.msgs:
+                            self.msgs[idx]["shown"] = text
+                            if final:
+                                self.msgs[idx]["final"] = True
+                        self.last_edit_at = last
+                    self._persist()
+
+    def _edit_now(self, message_id, text):
+        for attempt in range(3):
+            try:
+                tg_call("editMessageText",
+                        {"chat_id": self.chat_id,
+                         "message_id": message_id, "text": text[:4000]},
+                        timeout=30)
+                return True
+            except Exception as e:
+                if "not modified" in str(e).lower():
+                    return True
+                ra = _retry_after_s(e)
+                if ra is not None and attempt < 2:
+                    time.sleep(ra + 1)
+                    continue
+                log.warning("stream: edit failed chat %s msg %s: %s",
+                            self.chat_id, message_id, e)
+                return False
+        return False
+
+    def flush(self, timeout=30):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            with self._cond:
+                if not self._pending:
+                    return True
+            time.sleep(0.05)
+        return False
+
+    def close(self):
+        with self._cond:
+            self._stop_worker = True
+            self._cond.notify()
+
+    # -- observation -----------------------------------------------------
+    def observe(self, bubbles, elapsed_s, needs_approval=False):
+        """Feed one timedOut burst's bubbles. Never raises."""
+        try:
+            self._observe(bubbles or [], elapsed_s, needs_approval)
+        except Exception:
+            log.exception("stream: observe failed; abandoning streaming")
+            self.failed = True
+
+    def _observe(self, bubbles, elapsed_s, needs_approval):
+        if self.failed:
+            return
+        self.paused = bool(needs_approval)
+        texts = [str(b or "").strip() for b in bubbles]
+        # Bubble count grew: earlier bubbles are complete; final-edit
+        # any streamed message for them to authoritative text.
+        for idx in sorted(self.msgs):
+            if idx < len(texts) - 1 and not self.msgs[idx]["final"] \
+                    and texts[idx]:
+                self._queue_edit(idx, texts[idx], final=True)
+        if not texts or self.paused:
+            self.prev = {i: t for i, t in enumerate(texts)}
+            return
+        idx = len(texts) - 1
+        shown = _stable_shown(self.prev.get(idx, ""), texts[idx])
+        self.prev = {i: t for i, t in enumerate(texts)}
+        if elapsed_s < self.min_elapsed_s or len(shown) < self.min_chars:
+            return
+        shown = shown[:self.cap_chars]
+        cur = self.msgs.get(idx)
+        if cur is None:
+            if idx in self.msgs:
+                return
+            self._send_first(idx, shown)
+            return
+        if cur["final"]:
+            return
+        # Monotonic freeze: only strict extension, meaningful growth.
+        if shown.startswith(cur["shown"]) and \
+                len(shown) - len(cur["shown"]) >= 40:
+            self._queue_edit(idx, shown)
+
+    def _send_first(self, idx, text):
+        payload = {"chat_id": self.chat_id, "text": text[:4000],
+                   "disable_notification": idx != 0}
+        if idx == 0 and self.reply_to is not None:
+            payload["reply_parameters"] = {
+                "message_id": self.reply_to,
+                "allow_sending_without_reply": True}
+        try:
+            d = tg_call("sendMessage", payload, timeout=30)
+        except Exception as e:
+            log.warning("stream: first send failed chat %s: %s",
+                        self.chat_id, e)
+            self.failed = True
+            return
+        message_id = ((d or {}).get("result") or {}).get("message_id")
+        if message_id is None:
+            self.failed = True
+            return
+        with self._lock:
+            self.msgs[idx] = {"message_id": message_id, "shown": text,
+                              "final": False}
+            self.last_edit_at = time.time()
+        self._persist()
+        log.info("stream: chat %s bubble %d partial sent (%d chars)",
+                 self.chat_id, idx, len(text))
+
+    # -- final reconciliation ---------------------------------------------
+    def finalize(self, bubbles, sent_at_out=None):
+        """Deliver final bubbles exactly once, editing streamed
+        messages in place. Returns delivered texts (like
+        send_muse_bubbles)."""
+        texts = [str(b or "").strip() for b in (bubbles or [])
+                 if str(b or "").strip()]
+        self.flush()
+        delivered = []
+        for idx, text in enumerate(texts):
+            m = self.msgs.get(idx)
+            if m and not m["final"]:
+                if self._edit_now(m["message_id"], text[:4000]):
+                    m["shown"] = text[:4000]
+                    m["final"] = True
+                    delivered.append(text)
+                    if sent_at_out is not None:
+                        sent_at_out.append(time.time())
+                    rest = text[4000:]
+                    while rest:
+                        chunk, rest = rest[:4000], rest[4000:]
+                        send_reply(self.chat_id, chunk, notify=False)
+                    continue
+                # Edit failed: fall through to a fresh send so the
+                # final text still lands exactly once visibly.
+            elif m and m["final"]:
+                delivered.append(text)
+                if sent_at_out is not None:
+                    sent_at_out.append(time.time())
+                continue
+            loud = idx == 0 and not self.msgs
+            if send_reply(self.chat_id, text, notify=loud,
+                          reply_to_message_id=self.reply_to if loud else None):
+                delivered.append(text)
+                if sent_at_out is not None:
+                    sent_at_out.append(time.time())
+        # Vanished bubbles: delete orphan streamed messages.
+        for idx in sorted(self.msgs):
+            if idx >= len(texts) and not self.msgs[idx]["final"]:
+                try:
+                    tg_call("deleteMessage",
+                            {"chat_id": self.chat_id,
+                             "message_id": self.msgs[idx]["message_id"]},
+                            timeout=30)
+                except Exception:
+                    self._edit_now(self.msgs[idx]["message_id"],
+                                   "(superseded)")
+                self.msgs[idx]["final"] = True
+        self._persist()
+        self.close()
+        return delivered
+
+
+def deliver_bubbles(chat_id, bubbles, message_id=None, stream_out=None,
+                    sent_at_out=None):
+    """send_muse_bubbles, or streamed final reconciliation when this
+    turn actually streamed partials."""
+    streamer = (stream_out or {}).get("streamer")
+    if streamer is not None and streamer.has_messages():
+        return streamer.finalize(bubbles, sent_at_out=sent_at_out)
+    if streamer is not None:
+        streamer.close()
+    return send_muse_bubbles(chat_id, bubbles, message_id,
+                             sent_at_out=sent_at_out)
+
+
+def muse_turn_bubbles(prompt, new_thread=False, chat=None, files=None, state=None, chat_id=None, budget_s=_LONG_TURN_BUDGET_S, turn_token=None, route_key=None, stream_out=None, reply_to_message_id=None):
     """Send a prompt and wait for the full reply (serialized: one turn at a time on the shared browser)."""
     with _MUSE_TURN_LOCK:
         # The live path previously never touched the flag; keep /status accurate while this turn runs.
         _TURN_STATUS.update({"in_turn": True, "started_at": int(time.time())})
         try:
-            return _muse_turn_bubbles_unlocked(prompt, new_thread=new_thread, chat=chat, files=files, state=state, chat_id=chat_id, budget_s=budget_s, turn_token=turn_token, route_key=route_key)
+            return _muse_turn_bubbles_unlocked(prompt, new_thread=new_thread, chat=chat, files=files, state=state, chat_id=chat_id, budget_s=budget_s, turn_token=turn_token, route_key=route_key, stream_out=stream_out, reply_to_message_id=reply_to_message_id)
         finally:
             _TURN_STATUS.update({"in_turn": False, "started_at": 0})
 
 
-def _muse_turn_bubbles_unlocked(prompt, new_thread=False, chat=None, files=None, state=None, chat_id=None, budget_s=_LONG_TURN_BUDGET_S, turn_token=None, route_key=None):
+def _muse_turn_bubbles_unlocked(prompt, new_thread=False, chat=None, files=None, state=None, chat_id=None, budget_s=_LONG_TURN_BUDGET_S, turn_token=None, route_key=None, stream_out=None, reply_to_message_id=None):
     """Send a prompt and wait for the full reply, however long the turn takes.
 
     Returns (bubbles, completed). On completion bubbles holds every reply
@@ -1271,23 +1575,38 @@ def _muse_turn_bubbles_unlocked(prompt, new_thread=False, chat=None, files=None,
         raise RuntimeError("prompt was not submitted — the composer never took the text")
     started = time.time()
     noted = False
+    streamer = None
+    if stream_out is not None and chat_id is not None and _stream_bubbles_enabled():
+        streamer = StreamedReply(chat_id, reply_to_message_id,
+                                 state=state, turn_token=turn_token)
+        stream_out["streamer"] = streamer
     # Typing starts only now: prompt submitted, turn actually running.
     typing = TypingHeartbeat(chat_id).start()
     try:
         return _muse_wait_loop(prompt, send, thread_url, started,
                                state, chat_id, budget_s, turn_token,
-                               typing)
+                               typing, streamer=streamer)
     finally:
         typing.stop()
 
 
 def _muse_wait_loop(prompt, send, thread_url, started, state, chat_id,
-                    budget_s, turn_token, typing):
+                    budget_s, turn_token, typing, streamer=None):
     noted = False
+    prompt_confirmed = False
+    typing_on = True
     while True:
         typing.heartbeat()
+        # Burst schedule (round 8 A+): 20s bursts until the prompt is
+        # evidently landed (first non-empty messages / needsApproval),
+        # so prompt-not-seen miss accounting keeps its ~60s calibration;
+        # then short bursts feed streaming and free the serial queue
+        # for approve/deny between bursts.
+        burst_s = _LONG_TURN_POLL_S
+        if streamer is not None and prompt_confirmed:
+            burst_s = float(os.environ.get("TG_STREAM_BURST_S", "2"))
         try:
-            r = muse_wait(timeout_sec=_LONG_TURN_POLL_S)
+            r = muse_wait(timeout_sec=burst_s)
         except Exception as e:
             _MUSE_STATUS.update({"ok": False, "error": str(e)[:200],
                                  "error_at": int(time.time())})
@@ -1328,6 +1647,20 @@ def _muse_wait_loop(prompt, send, thread_url, started, state, chat_id,
             raise RuntimeError(err)
         bubbles = [str(b or "").strip() for b in ((r or {}).get("messages") or [])]
         bubbles = [b for b in bubbles if b]
+        needs_approval = bool(isinstance(r, dict) and r.get("needsApproval"))
+        if bubbles or needs_approval:
+            prompt_confirmed = True
+        if streamer is not None and isinstance(r, dict) and r.get("timedOut"):
+            streamer.observe(bubbles, time.time() - started,
+                             needs_approval=needs_approval)
+            # Typing honesty: edits are proof of work; stop typing
+            # while streaming grows or an approval waits on the user,
+            # resume if the stream freezes >15s mid-turn.
+            if needs_approval or streamer.actively_growing():
+                if typing_on:
+                    typing.stop(); typing_on = False
+            elif not typing_on:
+                typing = TypingHeartbeat(chat_id).start(); typing_on = True
         if not (isinstance(r, dict) and r.get("timedOut")):
             # Turn finished (or is waiting on an approval card, which the
             # caller surfaces with check_approval_note as before).
@@ -1335,6 +1668,7 @@ def _muse_wait_loop(prompt, send, thread_url, started, state, chat_id,
                 state.pop("relay_pending_turn", None)
             _MUSE_STATUS.update({"ok": True, "error": None,
                                  "success_at": int(time.time())})
+            typing.stop()
             return bubbles, True
         elapsed = time.time() - started
         if elapsed >= budget_s:
@@ -1346,12 +1680,16 @@ def _muse_wait_loop(prompt, send, thread_url, started, state, chat_id,
                 }
                 if chat_id is not None:
                     state["relay_pending_turn"]["chat_id"] = int(chat_id)
+                if streamer is not None and streamer.has_messages():
+                    state["relay_pending_turn"]["streamed"] = streamer.snapshot()
                 save_state(state)
             if chat_id is not None and not noted:
                 try:
-                    send_reply(chat_id, "Still working on this one — it's taking a while. I'll send the reply here when it's done.")
+                    send_reply(chat_id, "Still working on this one — it's taking a while. I'll send the reply here when it's done.",
+                               notify=not (streamer is not None and streamer.has_messages()))
                 except Exception as e:
                     log.warning("still-working note failed: %s", e)
+            typing.stop()
             return [], False
         if chat_id is not None and not noted and elapsed >= _LONG_TURN_STILL_WORKING_S:
             noted = True
@@ -2222,9 +2560,29 @@ def relay_muse_deltas(state):
         log.info("isolation: dropped %d delta(s) from unmapped thread %s",
                  len(new_texts), thread_url)
         new_texts = []
-    for digest, text in new_texts:
+    _streamed = []
+    if pending_fresh:
+        _streamed = [m for m in (pending_turn.get("streamed") or [])
+                     if isinstance(m, dict) and m.get("message_id")
+                     and not m.get("final")]
+        _streamed.sort(key=lambda m: m.get("bubble_index", 0))
+    for _si, (digest, text) in enumerate(new_texts):
         try:
-            ok = send_reply(dest, text)
+            if _si < len(_streamed):
+                # Round 8: late relay delivery edits the streamed
+                # partial in place; never a second copy.
+                try:
+                    tg_call("editMessageText",
+                            {"chat_id": dest,
+                             "message_id": _streamed[_si]["message_id"],
+                             "text": text[:4000]}, timeout=30)
+                    ok = True
+                except Exception as e:
+                    ok = "not modified" in str(e).lower()
+                    if not ok:
+                        log.warning("stream relay edit failed: %s", e)
+            else:
+                ok = send_reply(dest, text)
             if not ok:
                 log.warning("Muse delta relay to %s failed: digest=%s len=%d", dest, digest, len(text))
                 continue
@@ -3209,6 +3567,16 @@ def handle_command(cmd, arg, chat_id, state):
     if cmd == "help":
         send_reply(chat_id, HELP_TEXT)
         return True
+    if cmd in ("stop", "cancel"):
+        try:
+            r = muse_post("/muse/stop", {}, timeout=30)
+            if r.get("stopped"):
+                send_reply(chat_id, "Stopped the running turn.")
+            else:
+                send_reply(chat_id, "No turn is running right now.")
+        except Exception as e:
+            send_reply(chat_id, f"Stop failed: {e}")
+        return True
 
     if cmd in ("app", "start"):
         keyboard = miniapp_keyboard(_chat_thread_entry(state, chat_id).get("chat"))
@@ -3717,6 +4085,7 @@ def process_voice_turn(update, chat_id, file_id, message_id, next_offset, state)
         new_thread = turn_entry.get("new_thread", False)
         turn_entry["new_thread"] = False
         save_state(state)
+        stream_out = {}
         bubbles, completed = muse_turn_bubbles(
             prompt,
             new_thread=new_thread,
@@ -3725,6 +4094,7 @@ def process_voice_turn(update, chat_id, file_id, message_id, next_offset, state)
             chat_id=chat_id, route_key=_route_meta(update)["key"],
             budget_s=300,
             turn_token=turn_token,
+            stream_out=stream_out, reply_to_message_id=message_id,
         )
         muse_ok = completed
     except Exception as e:
@@ -3734,7 +4104,7 @@ def process_voice_turn(update, chat_id, file_id, message_id, next_offset, state)
             log.info("Skipping sorry fallback: pending-turn marker with token %s matches; the real reply will arrive via the relay.", turn_token)
         else:
             bubbles = ["Sorry — I had trouble reaching Muse just now. Try again in a moment."]
-    delivered = send_muse_bubbles(chat_id, bubbles, message_id)
+    delivered = deliver_bubbles(chat_id, bubbles, message_id, stream_out=locals().get('stream_out'))
     reply = "\n\n".join(delivered)
     for b in delivered:
         suppress_relay_reply(state, b)
@@ -3781,6 +4151,7 @@ def process_media_turn(update, chat_id, prompt, files, message_id, next_offset, 
         new_thread = turn_entry.get("new_thread", False)
         turn_entry["new_thread"] = False
         save_state(state)
+        stream_out = {}
         bubbles, completed = muse_turn_bubbles(
             chat_context_header(update) + prompt,
             new_thread=new_thread,
@@ -3790,6 +4161,7 @@ def process_media_turn(update, chat_id, prompt, files, message_id, next_offset, 
             chat_id=chat_id, route_key=_route_meta(update)["key"],
             budget_s=300,
             turn_token=turn_token,
+            stream_out=stream_out, reply_to_message_id=message_id,
         )
         muse_ok = completed
     except Exception as e:
@@ -3805,7 +4177,7 @@ def process_media_turn(update, chat_id, prompt, files, message_id, next_offset, 
                 os.unlink(p)
             except OSError:
                 pass
-    delivered = send_muse_bubbles(chat_id, bubbles, message_id)
+    delivered = deliver_bubbles(chat_id, bubbles, message_id, stream_out=locals().get('stream_out'))
     reply = "\n\n".join(delivered)
     for b in delivered:
         suppress_relay_reply(state, b)
@@ -3842,11 +4214,19 @@ def process_text_turn(chat_id, prompt, message_id, batch_offset, prompts,
     native_path = False
     first_update_id = (batch_offsets[0] - 1) if batch_offsets else None
 
+    stream_out = {}
+
     def _browser_turn():
         try:
+            # No streaming under native race: a streamed partial would
+            # already be visible if the native reply won.
+            _race = (_native_race_enabled() and not voice_once
+                     and not new_thread and chat is None)
             bubbles, completed = muse_turn_bubbles(
                 prompt, new_thread=new_thread, chat=chat, state=state,
-                chat_id=chat_id, turn_token=turn_token, route_key=route_key)
+                chat_id=chat_id, turn_token=turn_token, route_key=route_key,
+                stream_out=None if _race else stream_out,
+                reply_to_message_id=message_id)
             return {"ok": bool(completed and bubbles),
                     "bubbles": bubbles, "muse_ok": completed}
         except Exception as e:
@@ -3925,7 +4305,8 @@ def process_text_turn(chat_id, prompt, message_id, batch_offset, prompts,
                     log.exception("native intake: check_late failed for %s",
                                   nat["task_id"])
                     late_reply = None
-                if late_reply:
+                _streamer = stream_out.get("streamer")
+                if late_reply and not (_streamer is not None and _streamer.has_messages()):
                     log.info("native intake: late native reply won (%s)",
                              nat["task_id"])
                     bubbles = [late_reply]
@@ -3938,8 +4319,9 @@ def process_text_turn(chat_id, prompt, message_id, batch_offset, prompts,
     reply_at = 0.0
     try:
         sent_at = []
-        delivered = send_muse_bubbles(chat_id, bubbles, message_id,
-                                      sent_at_out=sent_at)
+        delivered = deliver_bubbles(chat_id, bubbles, message_id,
+                                    stream_out=stream_out,
+                                    sent_at_out=sent_at)
         bubbles_total = len([b for b in bubbles if str(b or "").strip()])
         if delivered and sent_at:
             # reply_sent = first bubble accepted by Telegram (first

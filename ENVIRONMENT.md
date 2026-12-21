@@ -49,6 +49,11 @@ quick-start subset: `.env.example`.
 | `TG_STREAM_ACTIVE_CHECK` | `0` disables the `/tg-stream-active` idle-close probe (token-recency layer stays). | `1` |
 | `TG_RELAY_MAIN_TO_DM` | Mirror main/unmapped-thread deltas into the owner DM. | off |
 | `TG_CHANNEL_TURNS` | Let channel posts trigger turns (off by default; bot-authored posts could loop). | off |
+| `TG_STREAM_BUBBLES` | Stream partial replies as edited Telegram messages (stable-prefix holdback, monotonic freeze, final overwrite). | off |
+| `TG_STREAM_MIN_S` | Minimum turn age before first streamed partial. | `8` |
+| `TG_STREAM_MIN_CHARS` | Minimum stable characters before first streamed partial. | `80` |
+| `TG_STREAM_EDIT_INTERVAL_S` | Minimum seconds between streamed edits per chat. | `2.5` |
+| `TG_STREAM_BURST_S` | Wait-burst seconds once prompt confirmed and streaming. | `2` |
 
 ## Native intake pilot (daemon, env-gated, default off)
 

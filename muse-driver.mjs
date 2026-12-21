@@ -1196,6 +1196,25 @@ class MuseDriver {
   }
 
   /**
+   * Stop the running turn (browser-watch parity, round 8). Runs on the
+   * READ queue on purpose: a long turn holds _serial for its whole
+   * wait, so a serial stop could never land until the turn ended.
+   * Clicking stop is a write, but it is the owner's cancel of their
+   * own turn; the wait loop observes the stop button disappearing
+   * and returns whatever partial reply exists.
+   */
+  async stopTurn() {
+    return this._readSerial(async () => {
+      const p = await this.requirePage()
+      const btn = p.locator(SELECTORS.stopButton).first()
+      const visible = await btn.isVisible().catch(() => false)
+      if (!visible) return { stopped: false, reason: 'no turn running' }
+      await btn.click({ timeout: 5000 })
+      return { stopped: true, threadUrl: p.url() }
+    })
+  }
+
+  /**
    * Read only the assistant messages that arrived since the last read
    * (delta read). A full readChat() resets the baseline, so a delta after
    * it returns only what came after.
