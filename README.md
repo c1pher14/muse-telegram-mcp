@@ -81,7 +81,7 @@ Plus a tiny **CLI** (`muse-cli.mjs`) for one-shot generation from scripts.
 ## Install
 
 ```bash
-git clone https://github.com/CryptoCode14/muse-telegram-mcp.git
+git clone https://github.com/c1pher14/muse-telegram-mcp.git
 cd muse-telegram-mcp
 npm install
 ```
@@ -221,7 +221,7 @@ A Python daemon that polls the Telegram Bot API, sends messages to Muse through 
 | `/review` | show the pending approval, if any |
 | `/approve` | approve the pending Muse approval once (Muse resumes and replies) |
 | `/deny` | deny the pending Muse approval |
-| `/always-allow` | always allow the pending approval (permanent for this approval) |
+| `/always_allow` | always allow the pending approval (permanent for this approval) |
 
 ### Mini App (`mcp/tg_miniapp/`)
 
@@ -237,7 +237,7 @@ A pending approval blocks a bot's Muse from answering any new messages, so a bot
 
 ### Telegram configuration
 
-Copy `.env.example` to `.env` and fill in your own values. Never commit the filled-in file.
+Copy `.env.example` to `.env` and fill in your own values. Never commit the filled-in file. The daemon loads `.env` from the working directory or repo root at startup (real environment / systemd `EnvironmentFile=` values win). Bring-up order per bot: create the bot with BotFather, note your numeric Telegram user ID for `OWNER_ID`, start one shim per bot (`MUSE_SHIM_PORT` + its own `MUSE_PROFILE_DIR`, log in once), then run `python3 telegram/telegram-daemon.py` with `TELEGRAM_BOT_TOKEN`, `BOT_USERNAME`, `OWNER_ID`, and `MUSE_SHIM_URL` pointing at that shim.
 
 | Variable | Meaning |
 | --- | --- |
@@ -248,11 +248,29 @@ Copy `.env.example` to `.env` and fill in your own values. Never commit the fill
 | `MUSE_SHIM_URL` | base URL of this bot's shim (default `http://127.0.0.1:8787/v1`) |
 | `NATS_URL` | task-bus URL, if the task-review tools are used |
 | `A2A_URL` | task-bus HTTP URL, if the task-review tools are used |
-| `CHROME_PROFILE` | Chrome profile directory holding the Muse login |
+| `MUSE_PROFILE_DIR` | Chrome profile directory holding the Muse login |
+| `BOT_USERNAME` | bot username without @ (**required**) |
+| `MINIAPP_BASE_URL` | public HTTPS base URL serving the Mini App (enables Mini App buttons) |
+| `MCP_DIR` | directory holding `mcp/shim_decide.py` (default: `../mcp` next to the daemon) |
+| `MUSE_IDLE_TIMEOUT` | `0` = warm standby, browser never idle-closes |
+| `MUSE_PREWARM` | `1` = launch browser at shim start, first turn skips cold-start |
 | `CHROME_PATH` | path to the Chrome executable |
 
 ---
 
+
+### Tests
+
+```sh
+npm install
+for t in test_*.mjs; do node "$t" || exit 1; done
+python3 -m unittest discover -s telegram -p 'test_*.py'
+for t in mcp/test_*.py watchdog/test_*.py watchdog/tests/test_*.py; do
+  python3 -m unittest discover -s "$(dirname "$t")" -p "$(basename "$t")" || exit 1
+done
+```
+
+Python suites need `faster-whisper` + `numpy` + `ffmpeg` on PATH for voice paths and `nats-py` for intake paths; most tests stub those. Node suites need `npm install` first (playwright-core import).
 
 ## Public-repo standard
 

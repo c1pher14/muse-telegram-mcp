@@ -466,8 +466,14 @@ export function parseMultipart(buffer, contentType) {
 export async function prewarmDriver(drv = driver, logFn = log) {
   const t0 = Date.now()
   try {
-    await drv.listChats()
-    logFn(`pre-warm complete in ${Date.now() - t0}ms (browser warm)`)
+    if (typeof drv.warmUp === 'function') {
+      const st = await drv.warmUp()
+      logFn(`pre-warm complete in ${Date.now() - t0}ms (browser warm, ` +
+        `launch ${st.launchMs}ms goto ${st.gotoMs}ms ready ${st.ready} ${st.readyMs}ms)`)
+    } else {
+      await drv.listChats()
+      logFn(`pre-warm complete in ${Date.now() - t0}ms (browser warm)`)
+    }
     return true
   } catch (err) {
     logFn(`pre-warm failed after ${Date.now() - t0}ms: ${err && err.message}`)

@@ -1392,6 +1392,19 @@ async def _handle_visibility(receive, send):
     await _send_json(send, 200, {"status": "ok"})
 
 
+_WHISPER_MODEL = None
+
+
+def _whisper_model():
+    global _WHISPER_MODEL
+    if _WHISPER_MODEL is None:
+        from faster_whisper import WhisperModel
+        _WHISPER_MODEL = WhisperModel(
+            os.environ.get("WHISPER_MODEL", "tiny"),
+            device="cpu", compute_type="int8")
+    return _WHISPER_MODEL
+
+
 async def _handle_voice_transcribe(receive, send, scope):
     raw = await _read_raw_body(receive, send, 26 * 1024 * 1024)
     if raw is None:
@@ -1408,16 +1421,28 @@ async def _handle_voice_transcribe(receive, send, scope):
         await _send_json(send, 400, _error("missing audio"))
         return
     def _transcribe(data):
+        # faster-whisper 1.2.1 + PyAV 19: model.transcribe(path) throws
+        # TypeError (metadata_errors kwarg). Decode with ffmpeg to 16kHz
+        # mono float32 and hand transcribe a numpy array, same as the
+        # daemon's transcribe_voice. Model is cached process-wide:
+        # reloading it per request added ~1.4s to every voice note.
+        import subprocess
         import tempfile
-        from faster_whisper import WhisperModel
-        model = WhisperModel(os.environ.get("WHISPER_MODEL", "tiny"),
-                             device="cpu", compute_type="int8")
+        model = _whisper_model()
         fd, path = tempfile.mkstemp(suffix=".webm")
         try:
             with os.fdopen(fd, "wb") as f:
                 f.write(data)
-            segments, _info = model.transcribe(path)
-            return "".join(seg.text for seg in segments).strip()
+            proc = subprocess.run(
+                ["ffmpeg", "-v", "error", "-i", path,
+                 "-ar", "16000", "-ac", "1", "-f", "f32le", "-"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+            if proc.returncode != 0 or not proc.stdout:
+                raise RuntimeError("ffmpeg decode failed")
+            import numpy
+            audio = numpy.frombuffer(proc.stdout, dtype=numpy.float32)
+            segments, _info = model.transcribe(audio, language="en")
+            return " ".join(seg.text for seg in segments).strip()
         finally:
             try:
                 os.remove(path)

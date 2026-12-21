@@ -108,6 +108,33 @@ import json
 import hashlib
 import logging
 import os
+
+
+def _load_dotenv():
+    """Load .env (cwd, then repo root) without overwriting real env.
+
+    The README tells strangers to copy .env.example to .env; before
+    this, nothing read it and the daemon refused to start with no
+    hint why. systemd EnvironmentFile= still wins (already set)."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for cand in (os.path.join(os.getcwd(), ".env"),
+                 os.path.join(here, "..", ".env")):
+        try:
+            with open(cand) as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    key, _, value = line.partition("=")
+                    key, value = key.strip(), value.strip().strip('"').strip("'")
+                    if key and key not in os.environ:
+                        os.environ[key] = value
+            return
+        except OSError:
+            continue
+
+
+_load_dotenv()
 import re
 import shutil
 import socket

@@ -374,6 +374,13 @@ class MuseDriver {
 
   async launch() {
     if (this.isRunning()) return this.page
+    if (this._launching) return this._launching
+    this._launching = this._launchOnce().finally(() => { this._launching = null })
+    return this._launching
+  }
+
+  async _launchOnce() {
+    if (this.isRunning()) return this.page
     const { chromium } = await import('playwright-core')
 
     const launchPersistent = () =>
@@ -1846,6 +1853,21 @@ class MuseDriver {
   async _generateSpeech(text, { voice = DEFAULT_VOICE, speed = DEFAULT_SPEED, timeoutMs = 180000, outDir, clean = true } = {}) {
     const cleanText = clean ? cleanForSpeech(text) : String(text || '').trim()
     if (!cleanText) throw new Error('nothing speakable in the text')
+    // TTS cache: identical text+voice+speed never pays the ~25s
+    // browser generation turn twice. Cache file is content-addressed.
+    const cacheDir = outDir || path.join(__dirname, 'speech')
+    const cacheKey = createHash('sha256')
+      .update(`${voice}|${speed}|${cleanText}`, 'utf8').digest('hex').slice(0, 24)
+    const cacheFile = path.join(cacheDir, `tts-${cacheKey}.mp3`)
+    try {
+      const st = fs.statSync(cacheFile)
+      if (st.size >= 1000) {
+        return { file: cacheFile, bytes: st.size,
+                 voice: String(voice || DEFAULT_VOICE),
+                 speed: Math.min(Math.max(Number(speed) || DEFAULT_SPEED, 1), 200),
+                 mime: 'audio/mpeg', threadUrl: '', reply: '', cached: true }
+      }
+    } catch { /* cache miss: generate below */ }
     const prompt = buildSpeechPrompt(cleanText, voice, speed)
     const run = await this._run(prompt, { newThread: true, timeoutMs })
 
@@ -1869,7 +1891,7 @@ class MuseDriver {
         return null
       })
       if (audioUrl) break
-      await sleep(500)
+      await sleep(150)
     }
     if (!audioUrl) throw new Error('no audio blob URL appeared after clicking Play (Muse may not have generated a clip)')
 
@@ -1888,11 +1910,9 @@ class MuseDriver {
     const buf = Buffer.from(data.b64, 'base64')
     if (buf.length < 1000) throw new Error(`audio too small (${buf.length} bytes) — Muse may not have generated a clip`)
 
-    const dir = outDir || path.join(__dirname, 'speech')
-    fs.mkdirSync(dir, { recursive: true })
-    const safeVoice = String(voice || DEFAULT_VOICE).replace(/[^a-zA-Z0-9]/g, '')
-    const file = path.join(dir, `${Date.now().toString(36)}-${safeVoice}.mp3`)
-    fs.writeFileSync(file, buf)
+    fs.mkdirSync(cacheDir, { recursive: true })
+    fs.writeFileSync(cacheFile, buf)
+    const file = cacheFile
     return {
       file,
       bytes: buf.length,
@@ -2048,6 +2068,31 @@ class MuseDriver {
   }
 
   /** List the chats shown in the Muse sidebar (Main chat, Channels, Side chats). */
+  /** Pre-warm: browser up + app rendered enough for a turn, WITHOUT
+   * paying listChats' sidebar-row wait (up to 15s + 2s retry — the
+   * 28.4s pre-warm measured 2026-12-21). Races composer vs first
+   * sidebar row, capped; returns stage timings for the log. Not
+   * wrapped in _serial: a real turn arriving mid-warm joins the
+   * launch (deduped) instead of queueing behind sidebar hydration. */
+  async warmUp({ capMs = 8000 } = {}) {
+    const t0 = Date.now()
+    const p = await this.requirePage()
+    const launchMs = Date.now() - t0
+    await this.gotoApp()
+    const gotoMs = Date.now() - t0 - launchMs
+    let ready = 'cap'
+    try {
+      ready = await Promise.race([
+        p.locator(SELECTORS.editor).first()
+          .waitFor({ state: 'visible', timeout: capMs }).then(() => 'composer'),
+        p.locator(SELECTORS.threadRow).first()
+          .waitFor({ state: 'attached', timeout: capMs }).then(() => 'sidebar'),
+      ])
+    } catch { ready = 'cap' }
+    return { launchMs, gotoMs, readyMs: Date.now() - t0 - launchMs - gotoMs,
+             ready, totalMs: Date.now() - t0 }
+  }
+
   async listChats(query) {
     return this._serial(() => this._listChats(query))
   }

@@ -18,13 +18,13 @@
   ],
   "license": "MIT",
   "author": "Westin Kropf",
-  "homepage": "https://github.com/CryptoCode14/muse-telegram-mcp#readme",
+  "homepage": "https://github.com/c1pher14/muse-telegram-mcp#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/CryptoCode14/muse-telegram-mcp.git"
+    "url": "git+https://github.com/c1pher14/muse-telegram-mcp.git"
   },
   "bugs": {
-    "url": "https://github.com/CryptoCode14/muse-telegram-mcp/issues"
+    "url": "https://github.com/c1pher14/muse-telegram-mcp/issues"
   },
   "bin": {
     "muse-mcp": "muse-server.mjs",

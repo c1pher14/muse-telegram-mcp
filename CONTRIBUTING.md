@@ -5,7 +5,7 @@ Thanks for helping! This project automates a real browser, so a few invariants m
 ## Dev setup
 
 ```bash
-git clone https://github.com/CryptoCode14/muse-telegram-mcp.git
+git clone https://github.com/c1pher14/muse-telegram-mcp.git
 cd muse-telegram-mcp
 npm install
 npm run selftest        # log in to Muse once
