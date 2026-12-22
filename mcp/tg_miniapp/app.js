@@ -59,7 +59,7 @@ const MAX_HISTORY_MESSAGES = 500;
 // index.html carries the same string statically AND in the ?v= query
 // strings; if the stamp on the phone disagrees with the deployed
 // version, the WebView is running stale code. Bump on every deploy.
-const MINIAPP_BUILD = "20261222-miniapp3";
+const MINIAPP_BUILD = "20261222-miniapp4";
 if (typeof window !== "undefined") { try { window.MINIAPP_BUILD = MINIAPP_BUILD; } catch (e) {} }
 
 // --- Round A (Nov 30): native-app platform layer -----------------------
@@ -583,6 +583,25 @@ function isAudioUrl(url) {
   } catch (e) {
     return false;
   }
+}
+
+function isImageUrl(url) {
+  if (typeof url !== "string" || !url) return false;
+  if (url.startsWith("blob:")) return true;
+  try {
+    const u = new URL(url, "http://localhost/");
+    return /\.(png|jpe?g|gif|webp|avif|bmp)$/i.test(u.pathname) ||
+      /attachment|image|photo|screenshot/i.test(u.pathname);
+  } catch (e) { return false; }
+}
+function attachmentProxyUrl(url) {
+  return "/tg-attachment?token=" + enc(sessionToken) + "&bot=" + enc(bot || bootBot()) + "&url=" + enc(url);
+}
+function friendlyMediaLabel(url) {
+  const name = shortFilename(url);
+  // Dead UUID labels must never render (live bug 2026-12-22).
+  if (/^[0-9a-f]{8}-[0-9a-f-]{27,}$/i.test(name) || !name) return "Attachment";
+  return name;
 }
 
 // Fold-in round, Bug 3: classify a URL for native routing (telegram /
@@ -2771,17 +2790,32 @@ function renderMessage(msg) {
         audio.src = url;
         div.append(audio);
       }
-      // Fold-in round, Bug 3: media links are buttons routed through
-      // openExternalLink so Telegram opens them natively instead of
-      // navigating the WebView.
-      const mediaBtn = document.createElement("button");
-      mediaBtn.type = "button";
-      mediaBtn.className = "media-link link-btn";
-      mediaBtn.textContent = shortFilename(url);
-      mediaBtn.addEventListener("click", function () {
-        openExternalLink(url);
-      });
-      div.append(mediaBtn);
+      if (isImageUrl(url)) {
+        // Inline image via authenticated backend proxy (session cookies
+        // stay in browser; raw muse.ai/blob URLs are dead outside it).
+        const img = document.createElement("img");
+        img.className = "msg-image";
+        img.loading = "lazy";
+        img.alt = "Image";
+        img.src = attachmentProxyUrl(url);
+        img.addEventListener("click", function () { openExternalLink(new URL(img.src, location.href).href); });
+        img.addEventListener("error", function () {
+          const ph = document.createElement("div");
+          ph.className = "msg-image-unavailable";
+          ph.textContent = "Image unavailable";
+          img.replaceWith(ph);
+        });
+        div.append(img);
+      } else if (!isAudioUrl(url)) {
+        const mediaBtn = document.createElement("button");
+        mediaBtn.type = "button";
+        mediaBtn.className = "media-link link-btn";
+        mediaBtn.textContent = friendlyMediaLabel(url);
+        mediaBtn.addEventListener("click", function () {
+          openExternalLink(attachmentProxyUrl(url).startsWith("/") ? new URL(attachmentProxyUrl(url), location.href).href : url);
+        });
+        div.append(mediaBtn);
+      }
     });
   }
   attachMessageGestures(div);
@@ -6243,6 +6277,9 @@ const miniAppExports = {
   dedupeAgainstDom: dedupeAgainstDom,
   scheduleStreamReconnect: scheduleStreamReconnect,
   MINIAPP_BUILD: MINIAPP_BUILD,
+  isImageUrl: isImageUrl,
+  attachmentProxyUrl: attachmentProxyUrl,
+  friendlyMediaLabel: friendlyMediaLabel,
   readPendingSync: readPendingSync,
   writePendingSync: writePendingSync,
   pendingForThread: pendingForThread,

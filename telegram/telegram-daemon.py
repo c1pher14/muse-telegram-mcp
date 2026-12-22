@@ -1125,7 +1125,8 @@ def muse_send(prompt, new_thread=False, chat=None, files=None, state=None):
         payload["chat"] = chat
     if files:
         payload["files"] = files
-    data = muse_post("/muse/send", payload, timeout=180)
+    # Queued behind another bot turn (turn lock): wait, do not fail.
+    data = muse_post("/muse/send", payload, timeout=900)
     if state is not None:
         state["browser_state"] = "up"
     return data
@@ -3212,7 +3213,24 @@ def _media_urls(chat_target=None):
 _MEDIA_NO_TARGET = object()  # sentinel: caller did not pass a chat_target
 
 
-def maybe_send_new_media(chat_id, state, chat_target=_MEDIA_NO_TARGET):
+
+def _media_identity(url):
+    """Stable dedup identity: scheme/host/path, query+fragment stripped
+    (signed URLs rotate params for the same asset)."""
+    try:
+        u = urllib.parse.urlparse(str(url))
+        if u.scheme in ("http", "https"):
+            return "%s://%s%s" % (u.scheme.lower(), u.netloc.lower(), u.path)
+    except Exception:
+        pass
+    return str(url)
+
+
+def _sandbox_refs(text):
+    return re.findall(r"sandbox://[^\s)\]]+", text or "")
+
+
+def maybe_send_new_media(chat_id, state, chat_target=_MEDIA_NO_TARGET, origin="telegram", reply_text=""):
     """Send any files Muse attached in the latest reply as Telegram documents.
 
     Compares the chat's current media URLs against state["sent_media_urls"]
@@ -3231,23 +3249,54 @@ def maybe_send_new_media(chat_id, state, chat_target=_MEDIA_NO_TARGET):
     """
     if not isinstance(state, dict):
         return
+    if origin != "telegram":
+        # Scope: app-origin conversation NEVER forwards to Telegram.
+        return
     with _MEDIA_LOCK:
         try:
             if chat_target is _MEDIA_NO_TARGET:
                 chat_target = _chat_thread_entry(state, chat_id).get("chat")
-            after = _media_urls(chat_target)
-            if after is None:
-                return
-            sent = state.get("sent_media_urls")
-            if sent is None:
-                # First run: seed with everything already in the chat so
-                # old files are never sent as if they were new.
-                state["sent_media_urls"] = sorted(after)
-                save_state(state)
-                return
-            sent_set = set(sent) if isinstance(sent, list) else set()
-            new_urls = {u for u in after - sent_set if not _is_static_asset_url(u)}
+            # Per-chat/thread dedup (global set blocked cross-chat and
+            # signed-URL rotation broke identity). Legacy global list
+            # seeds this chat's set once.
+            per_chat = state.get("sent_media_by_chat")
+            if not isinstance(per_chat, dict):
+                per_chat = {}
+                state["sent_media_by_chat"] = per_chat
+            key = "%s|%s" % (chat_id, chat_target or "")
+            # Bounded poll: image cards mount lazily after reply text.
+            after = None
+            for _poll in range(4):
+                after = _media_urls(chat_target)
+                if after is None:
+                    return
+                sent = per_chat.get(key)
+                if sent is None:
+                    legacy = state.get("sent_media_urls")
+                    if legacy:
+                        per_chat[key] = sorted({_media_identity(u) for u in legacy})
+                    elif _sandbox_refs(reply_text):
+                        # Fresh attachment in this reply: do not seed it away.
+                        per_chat[key] = []
+                    else:
+                        # First sight, no legacy: baseline existing media
+                        # so old photos never resend as new.
+                        per_chat[key] = sorted({_media_identity(u) for u in after})
+                        save_state(state)
+                        return
+                    save_state(state)
+                    sent = per_chat[key]
+                sent_ids = set(sent) if isinstance(sent, list) else set()
+                new_urls = {u for u in after
+                            if _media_identity(u) not in sent_ids
+                            and not _is_static_asset_url(u)}
+                if new_urls or _poll == 3:
+                    break
+                time.sleep(1.5)
             if not new_urls:
+                refs = _sandbox_refs(reply_text)
+                if refs:
+                    log.warning("media pickup: reply has sandbox refs %s but no DOM media found for chat %s", refs, chat_id)
                 return
             try:
                 path = "/muse/media?download=1"
@@ -3301,8 +3350,8 @@ def maybe_send_new_media(chat_id, state, chat_target=_MEDIA_NO_TARGET):
                     except OSError:
                         pass
             # Record the new URLs as sent (cap the list so state stays small).
-            sent_set.update(new_urls)
-            state["sent_media_urls"] = sorted(sent_set)[-200:]
+            sent_ids.update(_media_identity(u) for u in new_urls)
+            per_chat[key] = sorted(sent_ids)[-200:]
             save_state(state)
         except Exception as e:
             log.warning("media pickup failed: %s", e)
@@ -4384,7 +4433,7 @@ def process_voice_turn(update, chat_id, file_id, message_id, next_offset, state,
         # (e.g. approval-only) — update is done.
         _mark_offsets_done(state, [next_offset] + list(extra_offsets or []))
     if muse_ok:
-        maybe_send_new_media(chat_id, state, chat_target=turn_chat)
+        maybe_send_new_media(chat_id, state, chat_target=turn_chat, reply_text=reply)
     if delivered:
         maybe_send_voice(chat_id, reply, state)
         check_approval_note(chat_id)
@@ -4457,7 +4506,7 @@ def process_media_turn(update, chat_id, prompt, files, message_id, next_offset, 
         # (e.g. approval-only) — update is done.
         _mark_offsets_done(state, next_offset)
     if muse_ok:
-        maybe_send_new_media(chat_id, state, chat_target=turn_chat)
+        maybe_send_new_media(chat_id, state, chat_target=turn_chat, reply_text=reply)
     if delivered:
         maybe_send_voice(chat_id, reply, state)
         check_approval_note(chat_id)
@@ -4627,7 +4676,7 @@ def process_text_turn(chat_id, prompt, message_id, batch_offset, prompts,
             else:
                 _mark_offsets_done(state, range(batch_offset - len(prompts) + 1, batch_offset + 1))
         if muse_ok and not native_path:
-            maybe_send_new_media(chat_id, state, chat_target=chat)
+            maybe_send_new_media(chat_id, state, chat_target=chat, reply_text=reply)
         if delivered:
             maybe_send_voice(chat_id, reply, state, voice_once=voice_once)
             check_approval_note(chat_id)

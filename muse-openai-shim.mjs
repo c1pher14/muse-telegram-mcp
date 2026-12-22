@@ -263,7 +263,7 @@ async function handleChat(req, res, body) {
       let turnResult = null
       if (wantTools) {
         // Buffer so we can decide tool_calls vs content before emitting.
-        const r = await driver.chat(prompt, { timeoutMs, newThread, files, chat })
+        const r = await driver.chat(prompt, { timeoutMs, newThread, files, chat, onStart: () => write(`data: ${JSON.stringify({ phase: 'thinking' })}\n\n`) })
         turnResult = r
         if (r.error) {
           // Headers are already sent: a throw would just end the stream
@@ -288,6 +288,7 @@ async function handleChat(req, res, body) {
         let emitted = ''
         const r = await driver.chatStream(prompt, {
           timeoutMs, newThread, files, chat,
+          onStart: () => write(`data: ${JSON.stringify({ phase: 'thinking' })}\n\n`),
           onDelta: (full) => {
             const next = full.startsWith(emitted) ? full.slice(emitted.length) : full
             emitted = full
@@ -576,6 +577,13 @@ export function startShim({ port = PORT, host = HOST } = {}) {
         // chat NAME and opens the wrong chat (media then comes back empty).
         const chat = target ? (/^\d+$/.test(target) ? Number(target) : target) : undefined
         const data = await driver.chatMedia(chat, { download, dir: params.get('dir') || undefined })
+        res.writeHead(200, { 'Content-Type': 'application/json', ...CORS_HEADERS })
+        return res.end(JSON.stringify(data))
+      }
+
+      if (req.method === 'GET' && url === '/v1/muse/attachment') {
+        const params = new URL(req.url, 'http://localhost').searchParams
+        const data = await driver.fetchAttachment(params.get('url') || '')
         res.writeHead(200, { 'Content-Type': 'application/json', ...CORS_HEADERS })
         return res.end(JSON.stringify(data))
       }

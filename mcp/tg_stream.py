@@ -291,6 +291,9 @@ def _parse_shim_sse_line(line):
         return ("error", "shim error")
     if isinstance(err, str) and err:
         return ("error", err)
+    phase = obj.get("phase")
+    if phase in ("queued", "thinking", "writing"):
+        return ("phase", phase)
     info = obj.get("new_thread_url")
     if isinstance(info, str) and info:
         thread = {"new_thread_url": info}
@@ -737,7 +740,9 @@ def _producer_thread(stream, prompt, chat, new_thread):
         headers=headers,
         method="POST",
     )
-    _set_phase(stream, "thinking")
+    # Honest phase: queued until shim reports turn actually started
+    # (turn lock acquired); never claim thinking while queued.
+    _set_phase(stream, "queued")
     LOGGER.info("stream start bot=%s port=%d", bot, port)
     try:
         with urllib.request.urlopen(request, timeout=SHIM_TIMEOUT_SECONDS) as response:
@@ -746,6 +751,8 @@ def _producer_thread(stream, prompt, chat, new_thread):
                 if kind == "delta":
                     if not _append_delta(stream, value):
                         break
+                elif kind == "phase":
+                    _set_phase(stream, value)
                 elif kind == "error":
                     _finish_stream(stream, error=value)
                     LOGGER.warning("stream shim error bot=%s", bot)

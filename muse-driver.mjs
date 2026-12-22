@@ -445,13 +445,61 @@ export function sanitizeActivity(lines) {
   return out
 }
 
+
+// Turn scheduler (2026-12-22 concurrency fix, Apinex consensus 3/4:
+// serial turn lock; Kimi parallel-contexts dissent rejected — auth/
+// session/memory per context unproven). One page per bot means ONE
+// turn at a time across ALL entry points. Daemon split send/wait
+// bursts used to free the serial queue between bursts, letting
+// tg-chat navigations and second sends move the page mid-turn and
+// overwrite _pending. Now: a turn (atomic chat, or send..wait) holds
+// the turn slot until it completes; wait bursts for the active turn
+// jump ahead of queued ops; other ops (reads that navigate, secure
+// store, media) queue behind the turn. Exempt ops (approval decide)
+// may interleave because they act on the active turn's own card.
+export class TurnScheduler {
+  constructor() { this.queue = []; this.running = false; this.activeTurn = false; this.depth = 0 }
+  submit(fn, kind = 'op') {
+    this.depth++
+    return new Promise((resolve, reject) => {
+      this.queue.push({ fn, kind, resolve, reject })
+      this._pump()
+    }).finally(() => { this.depth-- })
+  }
+  _eligible(e) {
+    if (!this.activeTurn) return true
+    return e.kind === 'turn-wait' || e.kind === 'exempt'
+  }
+  _pump() {
+    if (this.running) return
+    const i = this.queue.findIndex((e) => this._eligible(e))
+    if (i < 0) return
+    const [e] = this.queue.splice(i, 1)
+    this.running = true
+    if (e.kind === 'turn-start' || e.kind === 'turn-atomic') this.activeTurn = true
+    Promise.resolve().then(e.fn).then(
+      (v) => {
+        if (e.kind === 'turn-atomic') this.activeTurn = false
+        if (e.kind === 'turn-wait' && !(v && v.timedOut)) this.activeTurn = false
+        if (e.kind === 'turn-start' && v && v.sent === false) this.activeTurn = false
+        e.resolve(v)
+      },
+      (err) => {
+        // A failed start/wait must not wedge the bot forever.
+        if (e.kind !== 'op' && e.kind !== 'exempt') this.activeTurn = false
+        e.reject(err)
+      },
+    ).finally(() => { this.running = false; this._pump() })
+  }
+}
+
 class MuseDriver {
   constructor() {
     this.ctx = null
     this.page = null
     this.browser = null
     this.lastError = null
-    this._queue = Promise.resolve()
+    this._scheduler = new TurnScheduler()
     this._readQueue = Promise.resolve()
     this._serialDepth = 0 // queued + running _serial ops (prefetch idle gate)
     this._readDepth = 0
@@ -463,11 +511,9 @@ class MuseDriver {
   }
 
   /** Serialize browser actions (one window = one action at a time). */
-  _serial(fn) {
+  _serial(fn, kind = 'op') {
     this._serialDepth++
-    const run = this._queue.then(fn, fn)
-    this._queue = run.then(() => {}, () => {})
-    return run.finally(() => { this._serialDepth-- })
+    return this._scheduler.submit(fn, kind).finally(() => { this._serialDepth-- })
   }
 
   /** True only when no serial browser op is queued or running.
@@ -1381,7 +1427,7 @@ class MuseDriver {
 
   /** Send a prompt and wait for the full assistant reply. */
   async chat(prompt, opts = {}) {
-    return this._serial(() => this._run(prompt, opts))
+    return this._serial(() => { if (opts.onStart) opts.onStart(); return this._run(prompt, opts) }, 'turn-atomic')
   }
 
   /**
@@ -1389,17 +1435,17 @@ class MuseDriver {
    * @param {(fullText:string)=>void} opts.onDelta called with the cumulative reply text
    */
   async chatStream(prompt, opts = {}) {
-    return this._serial(() => this._run(prompt, opts))
+    return this._serial(() => { if (opts.onStart) opts.onStart(); return this._run(prompt, opts) }, 'turn-atomic')
   }
 
   /** Send a prompt without waiting for the reply. Pair with waitForReply(). */
   async send(prompt, opts = {}) {
-    return this._serial(() => this._send(prompt, opts))
+    return this._serial(() => this._send(prompt, opts), 'turn-start')
   }
 
   /** Wait for the reply to the most recent send() to finish. */
   async waitForReply(opts = {}) {
-    return this._serial(() => this._waitForReply(opts))
+    return this._serial(() => this._waitForReply(opts), 'turn-wait')
   }
 
   /**
@@ -1622,7 +1668,7 @@ class MuseDriver {
    * @returns {Promise<{decided:boolean, action:string, threadUrl:string}>}
    */
   async decideApproval(approve, opts = {}) {
-    return this._serial(() => this._decideApproval(approve, opts))
+    return this._serial(() => this._decideApproval(approve, opts), 'exempt')
   }
 
   async _decideApproval(approve, opts = {}) {
@@ -2090,7 +2136,7 @@ class MuseDriver {
     if (hit) return hit
     const key = hit === null ? null : this._speechCacheKey(text, opts)
     if (key && this._speechInFlight?.has(key)) return this._speechInFlight.get(key)
-    const run = this._serial(() => this._generateSpeech(text, opts))
+    const run = this._serial(() => this._generateSpeech(text, opts), 'turn-atomic')
     if (key) {
       ;(this._speechInFlight ??= new Map()).set(key, run)
       run.finally(() => { if (this._speechInFlight.get(key) === run) this._speechInFlight.delete(key) })
@@ -2217,7 +2263,7 @@ class MuseDriver {
    * @returns {Promise<{file:string, bytes:number, mime:string, width:number, height:number, threadUrl:string, reply:string}>}
    */
   async generateImage(prompt, opts = {}) {
-    return this._serial(() => this._generateImage(prompt, opts))
+    return this._serial(() => this._generateImage(prompt, opts), 'turn-atomic')
   }
 
   async _generateImage(prompt, { timeoutMs = 180000, outDir } = {}) {
@@ -2262,7 +2308,7 @@ class MuseDriver {
    * animated still. Can take several minutes.
    */
   async generateVideo(prompt, opts = {}) {
-    return this._serial(() => this._generateVideo(prompt, opts))
+    return this._serial(() => this._generateVideo(prompt, opts), 'turn-atomic')
   }
 
   async _generateVideo(prompt, { timeoutMs = 300000, outDir } = {}) {
@@ -2968,6 +3014,35 @@ class MuseDriver {
       atTop,
       scrollDiag,
     }
+  }
+
+  /** Fetch one attachment through the logged-in page session.
+   *  Mini App image proxy (Apinex consensus: authenticated backend
+   *  proxy). Only https muse.ai URLs or blob: (page-scoped) allowed;
+   *  size capped; credentials never leave the browser. */
+  async fetchAttachment(url) {
+    return this._readSerial(async () => {
+      const u = String(url || '')
+      let ok = u.startsWith('blob:')
+      if (!ok) {
+        try { const parsed = new URL(u); ok = parsed.protocol === 'https:' && (parsed.hostname === 'muse.ai' || parsed.hostname.endsWith('.muse.ai')) } catch { ok = false }
+      }
+      if (!ok) throw new Error('attachment URL not allowed')
+      const p = await this.requirePage()
+      const r = await p.evaluate(async (url) => {
+        const res = await fetch(url, { credentials: 'include' })
+        if (!res.ok) return { ok: false, status: res.status }
+        const ab = await res.arrayBuffer()
+        if (ab.byteLength > 15 * 1024 * 1024) return { ok: false, status: 413 }
+        const bytes = new Uint8Array(ab)
+        let str = ''
+        const CH = 0x8000
+        for (let i = 0; i < bytes.length; i += CH) str += String.fromCharCode.apply(null, bytes.subarray(i, i + CH))
+        return { ok: true, mime: res.headers.get('content-type') || 'application/octet-stream', b64: btoa(str), bytes: bytes.length }
+      }, u)
+      if (!r || !r.ok) throw new Error(`attachment fetch failed: ${(r && r.status) || 'unknown'}`)
+      return r
+    })
   }
 
   /** Extract media links (images/videos/attachments) from a chat's messages, optionally downloading. */

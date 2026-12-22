@@ -66,6 +66,7 @@ _JSON_ROUTES = (
     "/tg-chat",
     "/tg-media",
     "/tg-media-file",
+    "/tg-attachment",
     "/tg-stream-status",
     "/tg-stream-active",
     "/tg-approvals",
@@ -1023,6 +1024,38 @@ async def _serve_approvals(send, bot, head_only):
     }, head_only=head_only)
 
 
+
+async def _serve_attachment(send, qs, bot, head_only):
+    """Authenticated image proxy: fetch via shim page session, serve bytes.
+
+    Session token already validated by caller. URL allowlist enforced
+    again in driver (https muse.ai or blob: only, size cap)."""
+    import base64 as _b64
+    url = _first(qs, "url") or ""
+    proxy = _proxy_url(bot, "/v1/muse/attachment", {"url": url})
+    if not proxy:
+        await _send_json(send, 400, _error("bad bot"), head_only=head_only)
+        return
+    try:
+        def _fetch():
+            with urllib.request.urlopen(proxy, timeout=30) as resp:
+                return json.loads(resp.read().decode("utf-8", "replace"))
+        data = await asyncio.to_thread(_fetch)
+        raw = _b64.b64decode(data.get("b64") or "", validate=True)
+        if not raw or len(raw) > 15 * 1024 * 1024:
+            raise ValueError("bad attachment")
+        mime = str(data.get("mime") or "application/octet-stream")
+        if not (mime.startswith("image/") or mime.startswith("video/") or mime == "application/pdf"):
+            mime = "application/octet-stream"
+    except Exception:
+        await _send_json(send, 502, _error("attachment unavailable"), head_only=head_only)
+        return
+    headers = [(b"content-type", mime.encode()),
+               (b"content-length", str(len(raw)).encode()),
+               (b"cache-control", b"private, max-age=3600")]
+    await send({"type": "http.response.start", "status": 200, "headers": headers})
+    await send({"type": "http.response.body", "body": b"" if head_only else raw})
+
 async def _serve_media_file(send, qs, bot, head_only):
     name = _first(qs, "name") or ""
     resolved = _safe_media_path(name)
@@ -1733,6 +1766,10 @@ async def handle_tg_miniapp(scope, receive, send):
                 if value is not None and value != "":
                     params[key] = value
             await _proxy(send, bot, "/v1/muse/media", params, head_only)
+            return True
+
+        if path == "/tg-attachment":
+            await _serve_attachment(send, qs, bot, head_only)
             return True
 
         if path == "/tg-media-file":
