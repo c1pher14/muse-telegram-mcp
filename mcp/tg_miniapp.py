@@ -75,6 +75,9 @@ _JSON_ROUTES = (
     "/tg-visibility",
 )
 
+OWN_PATHS = tuple(_STATIC_ROUTES) + tuple(_JSON_ROUTES) + (
+    "/tg-voice-transcribe", "/tg-speak", "/tg-upload")
+
 _CONTENT_TYPES = {
     ".png": "image/png",
     ".jpg": "image/jpeg",
@@ -115,6 +118,50 @@ def _log(message):
         pass
 
 
+# --------------------------------------------------------------------------
+# endpoint timing instrumentation (phone-proof perf round)
+# Per (endpoint, cache_state) ring of server-side ms; every request logs
+# one line, and _timing_summary() exposes p50/p95 for tests/diagnostics.
+# Cache states: fresh | stale | miss | live | n/a. Driver queue wait is
+# inside the live fetch ms (the shim serial queue); cache hits bypass it.
+# --------------------------------------------------------------------------
+
+_TIMINGS = {}
+_TIMINGS_MAX = 200
+
+
+def _record_timing(endpoint, cache_state, ms):
+    key = (endpoint, cache_state)
+    ring = _TIMINGS.setdefault(key, [])
+    ring.append(float(ms))
+    if len(ring) > _TIMINGS_MAX:
+        del ring[: len(ring) - _TIMINGS_MAX]
+    _log("timing endpoint=%s cache=%s ms=%.1f" % (endpoint, cache_state, ms))
+
+
+def _percentile(values, pct):
+    if not values:
+        return None
+    ordered = sorted(values)
+    import math as _math
+    idx = min(len(ordered) - 1, max(0, _math.ceil(pct / 100.0 * len(ordered)) - 1))
+    return ordered[idx]
+
+
+def _timing_summary():
+    out = {}
+    for (endpoint, cache_state), ring in _TIMINGS.items():
+        out["%s:%s" % (endpoint, cache_state)] = {
+            "n": len(ring),
+            "p50_ms": _percentile(ring, 50),
+            "p95_ms": _percentile(ring, 95),
+        }
+    return out
+
+
+# Hosts embedding this handler must route EVERY path below to it before
+# any Bearer middleware, or the route 401s (live bug: /tg-stream-active
+# and /tg-visibility were missing from the host allowlist).
 # --------------------------------------------------------------------------
 # pure helpers (exported for tests)
 # --------------------------------------------------------------------------
@@ -692,6 +739,7 @@ async def _refresh_chats_cache(bot):
 
 async def _serve_chats(send, bot, params, head_only):
     """GET /tg-chats — cached list instantly, background refresh if stale."""
+    _t0 = time.monotonic()
     try:
         limit = int(params.get("limit")) if params.get("limit") not in (None, "") else None
     except (TypeError, ValueError):
@@ -712,10 +760,12 @@ async def _serve_chats(send, bot, params, head_only):
         cached_at = _chats_cache_iso(entry["fetched_at"])
         chats = _chats_cache_slice(entry["chats"], limit, offset)
         if age < _CHATS_CACHE_FRESH_SECONDS:
+            _record_timing("tg-chats", "fresh", (time.monotonic() - _t0) * 1000)
             await _send_json(send, 200, _chats_cache_payload(
                 chats, len(entry["chats"]), limit, offset,
                 False, cached_at, entry.get("threadUrl")), head_only=head_only)
             return
+        _record_timing("tg-chats", "stale", (time.monotonic() - _t0) * 1000)
         await _send_json(send, 200, _chats_cache_payload(
             chats, len(entry["chats"]), limit, offset,
             True, cached_at, entry.get("threadUrl")), head_only=head_only)
@@ -736,6 +786,7 @@ async def _serve_chats(send, bot, params, head_only):
         "fetched_at": fetched_at,
     }
     chats = _chats_cache_slice(_CHATS_CACHE[bot]["chats"], limit, offset)
+    _record_timing("tg-chats", "miss", (time.monotonic() - _t0) * 1000)
     await _send_json(send, 200, _chats_cache_payload(
         chats, len(_CHATS_CACHE[bot]["chats"]), limit, offset,
         False, _chats_cache_iso(fetched_at),
@@ -779,13 +830,29 @@ def _chat_cache_key(bot, params):
     return (bot, str(params.get("target") or ""), max_v, offset_v, first_page)
 
 
-def _invalidate_chat_cache(bot):
-    """Bump epoch first, then drop entries: in-flight refreshes that
-    captured the old epoch discard their result instead of committing
-    data from before the change."""
+def _invalidate_chat_cache(bot, target=None):
+    """Drop cached pages. With a target, only that chat's entries go —
+    a finished stream in one chat must not cold-start every other
+    chat switch (phone proof: 1-3s per switch after any send).
+    Epoch bumps only on full invalidation; targeted drops rely on
+    entry removal + commit-time payload validation."""
+    if target:
+        for key in [k for k in _CHAT_CACHE
+                    if k[0] == bot and str(k[1]) == str(target)]:
+            _CHAT_CACHE.pop(key, None)
+        return
     _CHAT_CACHE_EPOCH[bot] = _CHAT_CACHE_EPOCH.get(bot, 0) + 1
     for key in [k for k in _CHAT_CACHE if k[0] == bot]:
         _CHAT_CACHE.pop(key, None)
+
+
+def _mark_chats_stale(bot):
+    """Keep the list servable (stale-while-revalidate) instead of
+    popping it: popping forced the next /tg-chats into a ~3s live
+    driver read on reopen."""
+    entry = _CHATS_CACHE.get(bot)
+    if entry is not None:
+        entry["fetched_at"] = 0.0
 
 
 def _chat_payload_valid(parsed, key):
@@ -858,13 +925,15 @@ async def _driver_idle(bot):
 
 async def _serve_chat(send, bot, params, head_only):
     """GET /tg-chat with SWR cache; prefetch=1 refused while busy."""
+    _t0 = time.monotonic()
     key = _chat_cache_key(bot, params)
     epoch = _CHAT_CACHE_EPOCH.get(bot, 0)
     now = time.time()
     entry = _CHAT_CACHE.get(key)
     if params.get("prefetch") == "1":
         if entry is not None and now - entry["fetched_at"] < _CHAT_CACHE_FRESH_SECONDS:
-            await _send_json(send, 200, dict(entry["payload"], stale=False), head_only=head_only)
+            _record_timing("tg-chat", "fresh", (time.monotonic() - _t0) * 1000)
+            await _send_json(send, 200, dict(entry["payload"], stale=False, cache="fresh"), head_only=head_only)
             return
         if not await _driver_idle(bot):
             await _send_json(send, 409, {"status": "error", "code": "driver_busy"}, head_only=head_only)
@@ -872,11 +941,13 @@ async def _serve_chat(send, bot, params, head_only):
     if entry is not None:
         age = now - entry["fetched_at"]
         if age < _CHAT_CACHE_FRESH_SECONDS:
-            await _send_json(send, 200, dict(entry["payload"], stale=False), head_only=head_only)
+            _record_timing("tg-chat", "fresh", (time.monotonic() - _t0) * 1000)
+            await _send_json(send, 200, dict(entry["payload"], stale=False, cache="fresh"), head_only=head_only)
             return
         if age < _CHAT_CACHE_MAX_STALE_SECONDS and params.get("prefetch") != "1":
+            _record_timing("tg-chat", "stale", (time.monotonic() - _t0) * 1000)
             await _send_json(send, 200, dict(
-                entry["payload"], stale=True,
+                entry["payload"], stale=True, cache="stale",
                 cached_at=_chats_cache_iso(entry["fetched_at"])), head_only=head_only)
             asyncio.create_task(_refresh_chat_cache(bot, dict(params), key, epoch))
             return
@@ -890,7 +961,8 @@ async def _serve_chat(send, bot, params, head_only):
             await _send_json(send, 502, _error("shim unreachable"), head_only=head_only)
         return
     _chat_cache_commit(key, parsed, epoch)
-    await _send_json(send, 200, dict(parsed, stale=False), head_only=head_only)
+    _record_timing("tg-chat", "miss", (time.monotonic() - _t0) * 1000)
+    await _send_json(send, 200, dict(parsed, stale=False, cache="miss"), head_only=head_only)
 
 
 async def _serve_approvals(send, bot, head_only):
@@ -974,7 +1046,7 @@ async def _serve_stream_status(send, qs, bot, user_id, head_only):
         await _send_json(send, 403, _error("stream belongs to another user"), head_only=head_only)
         return
     if record.get("done"):
-        _invalidate_chat_cache(bot)
+        _invalidate_chat_cache(bot, record.get("chat"))
     try:
         seq = int(record.get("seq") or 0)
     except Exception:
@@ -999,8 +1071,8 @@ async def _serve_stream_status(send, qs, bot, user_id, head_only):
         # perf-r7: a new thread exists that the cached thread list cannot
         # know about yet — drop the cache so the next /tg-chats goes live
         # instead of serving a list without it.
-        _CHATS_CACHE.pop(bot, None)
-        _invalidate_chat_cache(bot)
+        _mark_chats_stale(bot)
+        _invalidate_chat_cache(bot, new_thread_url)
     await _send_json(send, 200, payload, head_only=head_only)
 
 
@@ -1017,7 +1089,7 @@ async def _serve_stream_active(send, qs, bot, user_id, head_only):
         _log("stream active rejected for bot %s" % (bot,))
         await _send_json(send, 403, _error("stream belongs to another bot"), head_only=head_only)
         return
-    await _send_json(send, 200, {"status": "ok", "active": True, "stream_id": stream_id, "chat": record.get("chat")}, head_only=head_only)
+    await _send_json(send, 200, {"status": "ok", "active": True, "stream_id": stream_id, "chat": record.get("chat"), "phase": record.get("phase")}, head_only=head_only)
 
 
 _APPROVE_CLAIMS = {}

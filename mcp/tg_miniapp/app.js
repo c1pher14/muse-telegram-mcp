@@ -6,6 +6,12 @@ let chatOffset = 0;
 let lastSeq = 0;
 let activeStreamId = null;
 let streaming = false;
+// Phone-proof round: a stream is bound to the chat it started in.
+// Content arriving while the user views another chat is buffered,
+// never rendered into the wrong chat; switching back repaints it and
+// stream end reconciles from /tg-chat.
+let activeStreamChat = null;
+let streamBufferedText = "";
 let reconnectAttempts = 0;
 let attachedFileName = null;
 let attachedFileBytes = 0;
@@ -53,7 +59,7 @@ const MAX_HISTORY_MESSAGES = 500;
 // index.html carries the same string statically AND in the ?v= query
 // strings; if the stamp on the phone disagrees with the deployed
 // version, the WebView is running stale code. Bump on every deploy.
-const MINIAPP_BUILD = "20261221-r8";
+const MINIAPP_BUILD = "20261222-miniapp2";
 if (typeof window !== "undefined") { try { window.MINIAPP_BUILD = MINIAPP_BUILD; } catch (e) {} }
 
 // --- Round A (Nov 30): native-app platform layer -----------------------
@@ -3214,7 +3220,7 @@ function reauthOnce() {
 
 async function fetchWithReauth(buildUrl, opts) {
   let res = await fetch(buildUrl(), opts);
-  if (res && res.status === 403) {
+  if (res && (res.status === 403 || res.status === 401)) {
     await reauthOnce();
     res = await fetch(buildUrl(), opts);
   }
@@ -3418,15 +3424,17 @@ async function loadThreads() {
   firstThreadTarget = null;
   firstPageChats = [];
   const list = $("thread-list");
-  if (list) list.replaceChildren();
+  // Phone-proof round: never blank a cached list paint while the
+  // refresh fetches — stale paint stays, fresh rows replace on land
+  // (fetchThreadsPage clears before rendering). Spinner only when
+  // there is nothing on screen yet.
+  const hasPaint = !!(list && list.children && list.children.length > 0);
   const more = $("btn-more-threads");
-  if (more) more.hidden = true;
+  if (more && !hasPaint) more.hidden = true;
   const empty = $("threads-empty");
-  if (empty) empty.hidden = true;
-  // Round A: the list shows a loading state while the first page
-  // fetches instead of an empty-looking screen.
+  if (empty && !hasPaint) empty.hidden = true;
   const loading = $("threads-loading");
-  if (loading) loading.hidden = false;
+  if (loading) loading.hidden = hasPaint;
   if (!threadSearchWired) {
     const search = $("thread-search");
     if (search) {
@@ -3974,6 +3982,7 @@ async function openThread(target, displayTitle) {
     // Typing-bubble fix round 2: if a reply is already generating in this
     // thread (e.g. sent from Telegram), show the typing bubble on open
     // instead of leaving the user staring at stale history.
+    try { paintBufferedStream(); } catch (e) {}
     tryReattachStream().catch(function () {});
     return;
   }
@@ -4069,6 +4078,8 @@ function finishStreaming() {
   try { cloudRemove(streamKey(bot)); } catch (e) {}
   streaming = false;
   activeStreamId = null;
+  activeStreamChat = null;
+  streamBufferedText = "";
   hideTypingBubble();
   if (streamBubbleEl) {
     // Typing-bubble fix round 2: a streaming bubble with no text must
@@ -4178,6 +4189,12 @@ function finalizeTurn(doneEvent) {
     optimisticText = null;
   }
   refreshMessageStatuses();
+  // Reconcile the finished reply from the server read so a reply that
+  // streamed while the user was in another chat (buffered, unrendered)
+  // still loads here, exactly once (replace render dedupes).
+  if (!adoptThreadAfterSend && currentChat != null && String(currentChat) !== "") {
+    try { refreshThreadReplace(currentChat).catch(function () {}); } catch (e) {}
+  }
   if (adoptThreadAfterSend) {
     adoptThreadAfterSend = false;
     const url = doneEvent && doneEvent.new_thread_url;
@@ -4195,12 +4212,28 @@ function finalizeTurn(doneEvent) {
   }
 }
 
+function streamRenderAllowed() {
+  if (activeStreamChat == null || String(activeStreamChat) === "") return true;
+  return streamThreadMatches(String(activeStreamChat), currentChat, currentThreadTitle);
+}
+function paintBufferedStream() {
+  if (!streamBufferedText || !streamRenderAllowed()) return;
+  if (!streamBubbleEl) createStreamingBubble();
+  if (streamTextNode) streamTextNode.nodeValue += streamBufferedText;
+  streamBufferedText = "";
+}
 function handleSseEvent(ev) {
   if (!ev || typeof ev !== "object") return;
   if (typeof ev.seq === "number") lastSeq = Math.max(lastSeq, ev.seq);
   if (ev.kind === "ping") return;
   if (ev.kind === "error") {
     const msg = ev.error != null ? String(ev.error) : "Stream error";
+    if (!streamRenderAllowed()) {
+      showToast(msg);
+      adoptThreadAfterSend = false;
+      finishStreaming();
+      return;
+    }
     if (streamTextNode) {
       if (streamTextNode.nodeValue) streamTextNode.nodeValue += "\n";
       streamTextNode.nodeValue += msg;
@@ -4229,6 +4262,11 @@ function handleSseEvent(ev) {
     return;
   }
   if (ev.kind === "content") {
+    if (!streamRenderAllowed()) {
+      if (typeof ev.content === "string") streamBufferedText += ev.content;
+      return;
+    }
+    paintBufferedStream();
     const stick = shouldStickToBottom();
     if (typeof ev.content === "string" && ev.content !== "") {
       // Typing-bubble fix round 2: the streaming bubble is created lazily
@@ -4449,6 +4487,8 @@ async function handleSend(promptOverride, opts) {
   updateAttachChip();
   setSendEnabled(false);
   streaming = true;
+  activeStreamChat = currentChat == null ? null : String(currentChat);
+  streamBufferedText = "";
   showTypingBubble();
   const body = { token: sessionToken, prompt: prompt };
   if (currentChat !== null && currentChat !== undefined) body.chat = currentChat;
@@ -4803,6 +4843,7 @@ async function tryReattachStreamInner() {
           adoptThreadAfterSend = true;
         }
         streaming = true;
+        activeStreamChat = data.chat != null ? String(data.chat) : (currentChat == null ? null : String(currentChat));
         setStatus("Rejoining reply…");
         // Typing-bubble fix round 2: show the typing bubble while
         // rejoining — the streaming bubble is created lazily on the first
@@ -4871,6 +4912,7 @@ async function tryReattachStreamInner() {
       adoptThreadAfterSend = true;
     }
     streaming = true;
+    activeStreamChat = saved.chat != null ? String(saved.chat) : (currentChat == null ? null : String(currentChat));
     setStatus("Rejoining reply…");
     // Typing-bubble fix round 2: show the typing bubble while rejoining —
     // the streaming bubble is created lazily on the first content chunk.
@@ -6009,6 +6051,7 @@ const miniAppExports = {
   REACTION_EMOJIS: REACTION_EMOJIS,
   fetchThreadsPage: fetchThreadsPage,
   loadThreads: loadThreads,
+  streamRenderAllowed: streamRenderAllowed,
   // Round 3: open indicator + thread preview helpers, exposed for tests.
   markOpenThread: markOpenThread,
   threadPreviewOf: threadPreviewOf,
@@ -6081,6 +6124,9 @@ const miniAppExports = {
 if ((typeof window !== "undefined" && window.__MINIAPP_TEST__) ||
     (typeof module !== "undefined" && module.exports)) {
   miniAppExports.__setSessionToken = function (t) { sessionToken = t; };
+  miniAppExports.__setStreamBinding = function (chat, buffered) { activeStreamChat = chat; streamBufferedText = buffered || ""; };
+  miniAppExports.__getStreamBuffered = function () { return streamBufferedText; };
+  miniAppExports.__setCurrentChat = function (c, t) { currentChat = c; currentThreadTitle = t || null; };
 }
 miniAppExports.trimPending = trimPending;
 miniAppExports.pendingEchoed = pendingEchoed;

@@ -1,0 +1,97 @@
+"""Phone-proof Mini App perf drills: timing, granular invalidation,
+host route manifest (stream-active 401), stale-not-popped chats."""
+import asyncio
+import os
+import sys
+import time
+import unittest
+
+sys.path.insert(0, os.path.dirname(__file__))
+os.environ.setdefault("OWNER_ID", "111111111")
+import tg_miniapp as mini
+
+
+class TestRouteManifest(unittest.TestCase):
+    def test_stream_active_and_visibility_are_own_paths(self):
+        # Live 401 root cause: host allowlist omitted these, request fell
+        # through to Bearer middleware. OWN_PATHS is the contract hosts
+        # must route before auth middleware.
+        for path in ("/tg-stream-active", "/tg-visibility", "/tg-chats",
+                     "/tg-chat", "/tg-stream-status"):
+            self.assertIn(path, mini.OWN_PATHS)
+            self.assertTrue(mini._is_own_path(path))
+
+
+class TestGranularInvalidation(unittest.TestCase):
+    def setUp(self):
+        mini._CHAT_CACHE.clear()
+        mini._CHATS_CACHE.clear()
+
+    def _seed(self, bot, target):
+        key = (bot, target, 100, 0, True)
+        mini._CHAT_CACHE[key] = {
+            "payload": {"messages": [], "openedTarget": target},
+            "fetched_at": time.time(),
+        }
+        return key
+
+    def test_targeted_drop_keeps_other_chats(self):
+        a = self._seed("bot", "Chat A")
+        b = self._seed("bot", "Chat B")
+        mini._invalidate_chat_cache("bot", "Chat A")
+        self.assertNotIn(a, mini._CHAT_CACHE)
+        self.assertIn(b, mini._CHAT_CACHE)
+
+    def test_full_drop_clears_bot_only(self):
+        self._seed("bot", "Chat A")
+        other = self._seed("other", "Chat A")
+        mini._invalidate_chat_cache("bot")
+        self.assertIn(other, mini._CHAT_CACHE)
+        self.assertEqual(
+            [k for k in mini._CHAT_CACHE if k[0] == "bot"], [])
+
+    def test_mark_chats_stale_keeps_list_servable(self):
+        mini._CHATS_CACHE["bot"] = {
+            "chats": [{"title": "x"}], "threadUrl": "",
+            "fetched_at": time.time()}
+        mini._mark_chats_stale("bot")
+        self.assertIn("bot", mini._CHATS_CACHE)
+        self.assertEqual(mini._CHATS_CACHE["bot"]["fetched_at"], 0.0)
+
+
+class TestTiming(unittest.TestCase):
+    def test_summary_percentiles(self):
+        mini._TIMINGS.clear()
+        for ms in (1, 2, 3, 4, 100):
+            mini._record_timing("tg-chat", "fresh", ms)
+        mini._record_timing("tg-chat", "miss", 3000)
+        summary = mini._timing_summary()
+        self.assertEqual(summary["tg-chat:fresh"]["n"], 5)
+        self.assertEqual(summary["tg-chat:fresh"]["p50_ms"], 3)
+        self.assertEqual(summary["tg-chat:miss"]["p95_ms"], 3000)
+
+
+class TestServeChatCacheState(unittest.TestCase):
+    def test_fresh_hit_fast_and_labeled(self):
+        mini._CHAT_CACHE.clear()
+        key = ("bot", "Chat A", 100, 0, True)
+        mini._CHAT_CACHE[key] = {
+            "payload": {"messages": [{"role": "user", "text": "hi"}],
+                        "openedTarget": "Chat A"},
+            "fetched_at": time.time()}
+        sent = []
+
+        async def send(msg):
+            sent.append(msg)
+
+        t0 = time.monotonic()
+        asyncio.run(mini._serve_chat(
+            send, "bot", {"target": "Chat A", "first_page": "1"}, False))
+        elapsed_ms = (time.monotonic() - t0) * 1000
+        self.assertLess(elapsed_ms, 300)
+        body = b"".join(m.get("body", b"") for m in sent)
+        self.assertIn(b'"cache": "fresh"', body)
+
+
+if __name__ == "__main__":
+    unittest.main()
