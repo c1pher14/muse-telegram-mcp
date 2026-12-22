@@ -1151,7 +1151,15 @@ class MuseDriver {
           a: await p.locator(SELECTORS.assistant).count(),
           u: await p.locator(SELECTORS.user).count(),
         })
-        ;({ a: before, u: userBefore } = await countBoth())
+        if (wantUuid) {
+          // Baseline from _openChat's assistant count; DOM count scans
+          // on a heavy thread widen the redirect window. userBefore
+          // undefined -> wait uses count-slice window + digest proof.
+          before = this._lastDeltaCount || 0
+          userBefore = undefined
+        } else {
+          ;({ a: before, u: userBefore } = await countBoth())
+        }
         let stablePolls = 0
         // Targeted path: _openChat already settled on this thread, one
         // count is the baseline; stable-polling widens the move window.
@@ -1169,11 +1177,13 @@ class MuseDriver {
         await p.keyboard.press('Control+A').catch(() => {})
         await p.keyboard.press('Delete').catch(() => {})
         try { if (prompt) await p.keyboard.insertText(prompt) } catch { /* fall back below */ }
-        await sleep(120)
-        if (prompt && !(await this.composerText()).trim()) {
-          await p.keyboard.type(prompt, { delay: 1 })
+        if (!wantUuid) {
+          await sleep(120)
+          if (prompt && !(await this.composerText()).trim()) {
+            await p.keyboard.type(prompt, { delay: 1 })
+          }
+          await sleep(150)
         }
-        await sleep(150)
 
         t0 = Date.now()
         // Did the prompt actually land in the composer? An empty composer
@@ -1181,7 +1191,7 @@ class MuseDriver {
         // below treated it as one (long-turn live test 2026-11-20: cold
         // browser + new thread, typing went nowhere, composer stayed empty,
         // _send reported sent=true and the wait then failed the prompt check).
-        const hadText = (await this.composerText()).trim().length > 0
+        const hadText = wantUuid ? !!prompt : (await this.composerText()).trim().length > 0
         // A files-only message has no text but IS content: without this the
         // loop below only marks it sent when the stop button is observed, and
         // a fast reply means the send button gets clicked a second time.
@@ -1358,12 +1368,24 @@ class MuseDriver {
     // error) so the caller keeps waiting for the reply that is coming.
     // Once confirmed, promptConfirmed skips the check on re-polls.
     const pendingPrompt = this._pending || {}
+    let waitMoves = 0
+    const guardTarget = async () => {
+      if (!pendingTarget || threadUuidFromUrl(p.url()) === pendingTarget) return true
+      waitMoves++
+      console.log(`[muse-driver] wait moved off target #${waitMoves} landed=${p.url()} target=${pendingTarget}`)
+      if (waitMoves >= 2) return false
+      await this._openChat(`${APP_ORIGIN}/thread/${pendingTarget}`).catch(() => {})
+      return threadUuidFromUrl(p.url()) === pendingTarget
+    }
+    const deadResult = () => ({ reply: '', messages: [], threadUrl: p.url(), elapsedMs: Date.now() - startTime,
+      error: `dedicated thread dead: target ${pendingTarget} redirects to ${p.url()} — refusing to read ambient` })
     if (startUser !== undefined && !pendingPrompt.promptConfirmed) {
       const userDeadline = Math.min(deadline, Date.now() + 20000)
       let promptSeen = false
       let turnRunning = false
       const sentDigest = pendingPrompt.promptDigest || (pendingPrompt.prompt ? promptDigest(pendingPrompt.prompt) : null)
       while (Date.now() < userDeadline) {
+        if (!(await guardTarget())) return deadResult()
         await this._scrollToNewest(p)
         await sleep(300)
         if ((await p.locator(SELECTORS.user).count()) > startUser) { promptSeen = true; break }
@@ -1409,6 +1431,7 @@ class MuseDriver {
     }
 
     while (Date.now() < deadline) {
+      if (!(await guardTarget())) return deadResult()
       // count() returns 1 for a mounted-but-hidden button; isVisible()
       // is the actual "is a turn running" signal.
       const stop = await p.locator(SELECTORS.stopButton).first().isVisible().catch(() => false)
