@@ -150,5 +150,36 @@ class TestVoiceWorkerOffLoop(unittest.TestCase):
                 setattr(daemon, n, fn)
 
 
+    def test_voice_plus_followup_text_one_turn(self):
+        orig = {n: getattr(daemon, n) for n in
+                ("transcribe_voice", "muse_turn_bubbles", "send_muse_bubbles",
+                 "maybe_send_new_media", "maybe_send_voice",
+                 "check_approval_note", "chat_context_header",
+                 "_chat_thread_entry", "save_state", "suppress_relay_reply")}
+        daemon._OFFSET_DONE.clear()
+        seen = {}
+        try:
+            daemon.transcribe_voice = lambda fid: "weather please"
+            daemon.chat_context_header = lambda u: ""
+            daemon._chat_thread_entry = lambda s, c, m=None: {"chat": None, "new_thread": False}
+            daemon.save_state = lambda s: None
+            daemon.muse_turn_bubbles = lambda prompt, **k: seen.update(prompt=prompt) or (["one reply"], True)
+            daemon.send_muse_bubbles = lambda cid, b, mid, sent_at_out=None: list(b)
+            daemon.maybe_send_new_media = lambda *a, **k: None
+            daemon.maybe_send_voice = lambda *a, **k: None
+            daemon.check_approval_note = lambda *a, **k: None
+            daemon.suppress_relay_reply = lambda *a, **k: None
+            state = {"offset": 41}
+            daemon.process_voice_turn(
+                {"message": {"chat": {"id": 7}}}, 7, "file1", 5, 42, state,
+                followup_prompts=["and tomorrow?"], extra_offsets=[43])
+            self.assertIn("weather please", seen["prompt"])
+            self.assertIn("and tomorrow?", seen["prompt"])
+            self.assertEqual(state["offset"], 43)
+        finally:
+            for n, fn in orig.items():
+                setattr(daemon, n, fn)
+
+
 if __name__ == "__main__":
     unittest.main()

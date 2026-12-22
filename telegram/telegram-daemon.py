@@ -4303,7 +4303,8 @@ def queued_prompt_batch(updates, current_index, chat_id, route_key=None):
     return batch, consumed_ids
 
 
-def process_voice_turn(update, chat_id, file_id, message_id, next_offset, state):
+def process_voice_turn(update, chat_id, file_id, message_id, next_offset, state,
+                       followup_prompts=None, extra_offsets=None):
     """Voice-note turn worker (round 7: off the poll loop, per-chat FIFO shard)."""
     voice_started = time.time()
     log.info("Voice note in chat %s, transcribing...", chat_id)
@@ -4315,14 +4316,25 @@ def process_voice_turn(update, chat_id, file_id, message_id, next_offset, state)
         # actually got the error note — a failed send
         # used to swallow the voice note silently.
         if send_reply(chat_id, "Sorry — I couldn't transcribe that voice note. Try sending it as text."):
-            _mark_offsets_done(state, next_offset)
+            _mark_offsets_done(state, [next_offset] + list(extra_offsets or []))
         return
     if not transcript:
         if send_reply(chat_id, "I couldn't hear anything in that voice note."):
-            _mark_offsets_done(state, next_offset)
+            _mark_offsets_done(state, [next_offset] + list(extra_offsets or []))
         return
     log.info("Voice transcript (%d chars): %r", len(transcript), transcript[:150])
     prompt = chat_context_header(update) + f"[voice note] {transcript}"
+    if followup_prompts:
+        # Same-poll voice+text coalescing: one turn, one reply, instead
+        # of serial turns stacking queue latency (live 2026-12-21:
+        # voice 51.5s then text ack->reply 70.2s, separate replies).
+        prompt += ("\n\nThe user also sent these messages right after "
+                   "the voice note. Answer everything in one coherent "
+                   "reply:\n\n" + "\n\n".join(
+                       f"[Message {i}]\n{t}"
+                       for i, t in enumerate(followup_prompts, 1)))
+        log.info("Batching voice note + %d follow-up prompt(s) in chat %s",
+                 len(followup_prompts), chat_id)
     muse_ok = False
     # Round 4: the text path generates a per-turn token
     # (Fix 5) so a late real reply is not preceded by a
@@ -4366,11 +4378,11 @@ def process_voice_turn(update, chat_id, file_id, message_id, next_offset, state)
     for b in delivered:
         suppress_relay_reply(state, b)
     if delivered and len(delivered) == len([b for b in bubbles if str(b or "").strip()]):
-        _mark_offsets_done(state, next_offset)
+        _mark_offsets_done(state, [next_offset] + list(extra_offsets or []))
     elif muse_ok and not [b for b in bubbles if str(b or "").strip()]:
         # Round 4: completed turn, no text bubbles
         # (e.g. approval-only) — update is done.
-        _mark_offsets_done(state, next_offset)
+        _mark_offsets_done(state, [next_offset] + list(extra_offsets or []))
     if muse_ok:
         maybe_send_new_media(chat_id, state, chat_target=turn_chat)
     if delivered:
@@ -4877,9 +4889,26 @@ def main():
                     chat_id, file_id, message_id = data
                     _send_ack(chat_id, message_id, 1, _batch_received_at,
                               msg_date=inbound_message.get("date"))
+                    # Same-poll follow-up texts from this chat coalesce
+                    # into the voice turn (one reply). Texts arriving in
+                    # a LATER poll while the voice turn runs still queue
+                    # serially — merging those would need a debounce
+                    # window delaying every turn; see report.
+                    follow_batch, follow_ids = queued_prompt_batch(
+                        updates, update_index + 1, chat_id,
+                        route_key=_route_meta(update)["key"],
+                    )
+                    batched_update_ids.update(follow_ids)
+                    followup_prompts = [t for _o, t, _m in follow_batch]
+                    extra_offsets = [o for o, _t, _m in follow_batch]
+                    for _o, _t, follow_mid in follow_batch:
+                        react_to_inbound(chat_id, follow_mid)
+                        _send_ack(chat_id, follow_mid, 1, _batch_received_at)
                     fut = _TURN_EXECUTOR.submit(
                         _route_meta(update)["key"], process_voice_turn,
-                        update, chat_id, file_id, message_id, next_offset, state)
+                        update, chat_id, file_id, message_id, next_offset, state,
+                        followup_prompts=followup_prompts,
+                        extra_offsets=extra_offsets)
                     fut._tg_chat_id = chat_id
                     fut.add_done_callback(_turn_done_callback)
                     _TURN_FUTURES.append(fut)

@@ -650,6 +650,7 @@ export function startShim({ port = PORT, host = HOST } = {}) {
         ;({ chat, newThread } = normalizeChatTarget(chat, newThread))
         log(`send target=${chat !== undefined ? chat : 'current'} newThread=${newThread} promptChars=${(body.prompt || '').length}`)
         const data = await driver.send(body.prompt || '', { newThread, files: body.files, chat })
+        log(`send landed=${data && data.threadUrl} target=${chat !== undefined ? chat : 'current'} newThread=${newThread}`)
         res.writeHead(200, { 'Content-Type': 'application/json', ...CORS_HEADERS })
         return res.end(JSON.stringify(data))
       }

@@ -156,6 +156,53 @@ export function normalizeChatTarget(chat, newThread = false) {
   return { chat, newThread: !!newThread }
 }
 
+const THREAD_UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i
+export function threadUuidFromUrl(url) {
+  const m = String(url || '').match(new RegExp(`/thread/(${THREAD_UUID_RE.source})(?:[/?#]|$)`, 'i'))
+  return m ? m[1].toLowerCase() : null
+}
+export function targetThreadUuid(target) {
+  if (typeof target !== 'string') return null
+  const s = target.trim()
+  if (new RegExp(`^${THREAD_UUID_RE.source}$`, 'i').test(s)) return s.toLowerCase()
+  return threadUuidFromUrl(s)
+}
+
+/**
+ * Strict landed-thread guard for UUID-targeted turns.
+ *
+ * Live 2026-12-21: goto(/thread/<uuid>) redirected to main
+ * (https://muse.ai/), the old verify accepted ANY URL change, the
+ * composer was ready on main, and voice+text prompts were submitted
+ * ambient into main chat. A targeted turn may only proceed when the
+ * landed URL's thread UUID equals the target UUID. Poll (slow SPA
+ * navigation/redirect-back), retry navigation bounded times, then
+ * fail loud — never submit into whatever thread happens to be open.
+ * Pure orchestration over getUrl/navigate so tests can drive fakes.
+ */
+export async function ensureLandedThread({
+  targetUuid, getUrl, navigate, attempts = 3, waitMs = 4000,
+  pollMs = 150, sleepFn = sleep, onAttempt = null,
+} = {}) {
+  const want = String(targetUuid || '').toLowerCase()
+  if (!want) throw new Error('ensureLandedThread called without a target thread UUID')
+  let landed = null
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    const deadline = Date.now() + waitMs
+    while (true) {
+      try { landed = getUrl() } catch { landed = null }
+      if (threadUuidFromUrl(landed) === want) return landed
+      if (Date.now() >= deadline) break
+      await sleepFn(pollMs)
+    }
+    if (onAttempt) onAttempt({ attempt: attempt + 1, landed, targetUuid: want })
+    if (attempt < attempts - 1 && navigate) await navigate(attempt + 1)
+  }
+  throw new Error(
+    `chat switch landed on wrong thread: target ${want}, landed ${landed || '(unknown)'} — refusing to submit ambient`,
+  )
+}
+
 export const promptDigest = (text) => {
   let t = String(text || '').trim()
   // Strip trailing reaction/emoji + whitespace runs: the app renders
@@ -885,9 +932,21 @@ class MuseDriver {
     const hasFiles = Array.isArray(files) && files.length > 0
     if ((!prompt || !prompt.trim()) && !hasFiles) throw new Error('prompt is empty')
     const p = await this.requirePage()
+    const wantUuid = newThread ? null : targetThreadUuid(chat)
     if (newThread) await this._newChat()
     else if (chat !== undefined && chat !== null && chat !== '') await this._openChat(chat)
     else await this.gotoApp()
+    // Isolation guard: a UUID-targeted turn must be on that exact
+    // thread before anything is typed. _openChat already asserts, but
+    // a late SPA redirect can still move the page afterwards — retry
+    // the open once, then fail loud instead of submitting ambient.
+    if (wantUuid && threadUuidFromUrl(p.url()) !== wantUuid) {
+      await this._openChat(chat)
+      await ensureLandedThread({
+        targetUuid: wantUuid, getUrl: () => p.url(), attempts: 1, waitMs: 2000,
+      })
+    }
+    console.log(`[muse-driver] send landed=${p.url()} target=${chat !== undefined ? chat : 'current'} newThread=${newThread}`)
     try {
       await this.waitForComposer()
     } catch (e) {
@@ -971,6 +1030,14 @@ class MuseDriver {
     // loop below only marks it sent when the stop button is observed, and
     // a fast reply means the send button gets clicked a second time.
     const hadContent = hadText || hasFiles
+    // Final pre-submit assertion: if the page moved off the target
+    // thread while typing/baselining, do NOT press Enter into the
+    // wrong (possibly main) chat.
+    if (wantUuid && threadUuidFromUrl(p.url()) !== wantUuid) {
+      throw new Error(
+        `chat switch landed on wrong thread before submit: target ${wantUuid}, landed ${p.url()} — refusing to submit ambient`,
+      )
+    }
     await p.keyboard.press('Enter')
 
     // Confirm the message actually left the composer; else click the send action.
@@ -2349,6 +2416,26 @@ class MuseDriver {
     // waitForComposer() still runs below — the gate can only delay, never
     // fail, the open.
     let switched = null
+    const targetUuid = targetThreadUuid(target)
+    const targetUrl = targetUuid ? `${APP_ORIGIN}/thread/${targetUuid}` : null
+    // Direct goto(/thread/<uuid>) can redirect to main (live
+    // 2026-12-21). Retry alternates: sidebar row click by observed
+    // thread id, then direct goto again. ensureLandedThread decides.
+    const navigateToTarget = async (attempt = 0) => {
+      if (attempt === 1) {
+        await this.gotoApp()
+        await p.locator(SELECTORS.threadRow).first()
+          .waitFor({ state: 'attached', timeout: 15000 }).catch(() => {})
+        const rows = await this._readThreadRows(p).catch(() => [])
+        const hit = rows.find((c) => String(c.id || '').toLowerCase() === targetUuid
+          || threadUuidFromUrl(c.url) === targetUuid)
+        if (hit) {
+          await p.locator(SELECTORS.threadRow).nth(hit.index).click()
+          return
+        }
+      }
+      await p.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: LAUNCH_TIMEOUT })
+    }
     const rowActive = (row) => async () => {
       try {
         if (p.url() !== beforeUrl) return true
@@ -2376,12 +2463,12 @@ class MuseDriver {
       switched = rowActive(row)
     } else {
       const s = String(target).trim()
-      if (/^https?:\/\//i.test(s)) {
+      if (targetUuid) {
+        await navigateToTarget(0)
+        switched = async () => threadUuidFromUrl(p.url()) === targetUuid
+      } else if (/^https?:\/\//i.test(s)) {
         await p.goto(s, { waitUntil: 'domcontentloaded', timeout: LAUNCH_TIMEOUT })
-        switched = async () => p.url() === s || p.url() !== beforeUrl
-      } else if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s)) {
-        await p.goto(`${APP_ORIGIN}/thread/${s}`, { waitUntil: 'domcontentloaded', timeout: LAUNCH_TIMEOUT })
-        switched = async () => p.url().includes(s)
+        switched = async () => p.url() === s
       } else {
         await this.gotoApp()
         // Same hydration wait as the numeric branch: the name match
@@ -2426,6 +2513,29 @@ class MuseDriver {
       }
     }
     await this._waitForThreadSwitch(p, switched)
+    if (targetUuid) {
+      // Strict identity, not "URL changed": redirect-to-main must
+      // retry (sidebar click, then goto) and ultimately fail loud.
+      await ensureLandedThread({
+        targetUuid,
+        getUrl: () => p.url(),
+        navigate: navigateToTarget,
+        attempts: 3,
+        waitMs: 4000,
+        onAttempt: ({ attempt, landed }) => console.log(
+          `[muse-driver] openChat target=${targetUuid} attempt=${attempt} landed=${landed}`),
+      })
+      await this.waitForComposer()
+      if (threadUuidFromUrl(p.url()) !== targetUuid) {
+        throw new Error(
+          `chat switch landed on wrong thread after composer ready: target ${targetUuid}, landed ${p.url()} — refusing to submit ambient`,
+        )
+      }
+      console.log(`[muse-driver] openChat landed=${p.url()} target=${targetUuid}`)
+      this._lastDeltaCount = await p.locator(SELECTORS.assistant).count().catch(() => 0)
+      this._sentPromptDigests.clear()
+      return { ok: true, url: p.url() }
+    }
     // Chat-switch fix (2026-12-09): the readiness gate above can only
     // delay, never fail — a click that never landed used to fall through
     // to waitForComposer + readChat on the PREVIOUS thread, silently
@@ -2446,7 +2556,7 @@ class MuseDriver {
             const want = cleanThreadTitle(target)
             if (active && cleanThreadTitle(active.title) === want) return true
             const st = String(target).trim()
-            if ((/^https?:\/\//i.test(st) || /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(st)) && p.url() !== beforeUrl) return true
+            if (/^https?:\/\//i.test(st) && p.url() === st) return true
           } else if (typeof target === 'number') {
             if (active && active.index === target) return true
           } else return true
