@@ -116,7 +116,49 @@ class TestStalePaintServer(unittest.TestCase):
         self.assertFalse(mini._chat_cache_commit(key, stale, 0))
         self.assertEqual(len(mini._CHAT_CACHE[key]["payload"]["messages"]), 4)
 
-    def test_fresh_param_bypasses_stale_serve(self):
-        import inspect
-        src = inspect.getsource(mini._serve_chat)
-        self.assertIn('params.get("fresh") != "1"', src)
+    def test_fresh_param_serves_stale_never_blocks(self):
+        # Consensus 2026-12-22: cached page never blocks behind a turn,
+        # fresh=1 included; stale serve + background refresh converges.
+        mini._CHAT_CACHE.clear()
+        key = ("bot", "Chat A", 100, 0, True)
+        mini._CHAT_CACHE[key] = {
+            "payload": {"messages": [{"role": "user", "text": "hi"}],
+                        "openedTarget": "Chat A"},
+            "fetched_at": time.time() - 10000}  # past max-stale too
+        sent = []
+        async def send(msg):
+            sent.append(msg)
+        t0 = time.monotonic()
+        asyncio.run(mini._serve_chat(
+            send, "bot",
+            {"target": "Chat A", "first_page": "1", "fresh": "1"}, False))
+        self.assertLess((time.monotonic() - t0) * 1000, 300)
+        body = b"".join(m.get("body", b"") for m in sent)
+        self.assertIn(b'"cache": "stale"', body)
+
+
+class TestAttachmentByteCache(unittest.TestCase):
+    def test_put_get_and_lru_bound(self):
+        mini._ATTACHMENT_CACHE.clear()
+        mini._attachment_cache_put("k1", "image/png", b"abc")
+        self.assertEqual(mini._attachment_cache_get("k1"), ("image/png", b"abc"))
+        for i in range(40):
+            mini._attachment_cache_put("k%d" % i, "image/png", b"x")
+        self.assertLessEqual(len(mini._ATTACHMENT_CACHE), 32)
+
+
+class TestChatsCachePersist(unittest.TestCase):
+    def test_loaded_entries_serve_stale(self):
+        import json as _json, tempfile
+        mini._CHATS_CACHE.clear()
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            _json.dump({"bot": {"chats": [{"title": "x"}], "threadUrl": ""}}, f)
+            path = f.name
+        old = mini._CHATS_CACHE_FILE
+        mini._CHATS_CACHE_FILE = path
+        try:
+            mini._load_chats_cache()
+        finally:
+            mini._CHATS_CACHE_FILE = old
+            os.unlink(path)
+        self.assertEqual(mini._CHATS_CACHE["bot"]["fetched_at"], 0.0)

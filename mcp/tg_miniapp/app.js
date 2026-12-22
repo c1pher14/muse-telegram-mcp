@@ -59,7 +59,7 @@ const MAX_HISTORY_MESSAGES = 500;
 // index.html carries the same string statically AND in the ?v= query
 // strings; if the stamp on the phone disagrees with the deployed
 // version, the WebView is running stale code. Bump on every deploy.
-const MINIAPP_BUILD = "20261222-miniapp4";
+const MINIAPP_BUILD = "20261222-miniapp5";
 if (typeof window !== "undefined") { try { window.MINIAPP_BUILD = MINIAPP_BUILD; } catch (e) {} }
 
 // --- Round A (Nov 30): native-app platform layer -----------------------

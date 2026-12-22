@@ -45,9 +45,9 @@ test('unbound stream (new chat) renders', () => {
 
 test('build stamp bumped for cache-bust', () => {
   const M = loadMiniApp()
-  assert.equal(M.MINIAPP_BUILD, '20261222-miniapp4')
+  assert.equal(M.MINIAPP_BUILD, '20261222-miniapp5')
   const idx = readFileSync(path.join(
     path.dirname(fileURLToPath(import.meta.url)),
     'mcp', 'tg_miniapp', 'index.html'), 'utf8')
-  assert.match(idx, /app\.js\?v=20261222-miniapp4/)
+  assert.match(idx, /app\.js\?v=20261222-miniapp5/)
 })

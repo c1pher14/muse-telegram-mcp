@@ -648,6 +648,42 @@ async def _proxy(send, bot, shim_path, params, head_only, chats_mode=False):
 _CHATS_CACHE = {}
 _CHATS_CACHE_FRESH_SECONDS = 30.0
 _CHATS_CACHE_REFRESHING = set()
+# Persisted so a server restart does not cold-start /tg-chats into a
+# live driver read queued behind a turn (live 2026-12-22: 58.8s miss).
+_CHATS_CACHE_FILE = os.environ.get(
+    "TG_CHATS_CACHE_FILE",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), ".tg-chats-cache.json"))
+
+
+def _load_chats_cache():
+    try:
+        with open(_CHATS_CACHE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        for bot, entry in (data or {}).items():
+            if isinstance(entry, dict) and isinstance(entry.get("chats"), list):
+                _CHATS_CACHE[bot] = {
+                    "chats": entry["chats"],
+                    "threadUrl": entry.get("threadUrl") or "",
+                    # Loaded entries are stale by definition: serve +
+                    # background refresh, never block on the driver.
+                    "fetched_at": 0.0,
+                }
+    except Exception:
+        pass
+
+
+def _save_chats_cache():
+    try:
+        tmp = _CHATS_CACHE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({b: {"chats": e["chats"], "threadUrl": e.get("threadUrl") or ""}
+                       for b, e in _CHATS_CACHE.items()}, f)
+        os.replace(tmp, _CHATS_CACHE_FILE)
+    except Exception:
+        pass
+
+
+_load_chats_cache()
 
 
 def _chats_cache_slice(chats, limit, offset):
@@ -734,6 +770,7 @@ async def _refresh_chats_cache(bot):
                 "threadUrl": parsed.get("threadUrl") or "",
                 "fetched_at": time.time(),
             }
+            _save_chats_cache()
     finally:
         _CHATS_CACHE_REFRESHING.discard(bot)
 
@@ -786,6 +823,7 @@ async def _serve_chats(send, bot, params, head_only):
         "threadUrl": parsed.get("threadUrl") or "",
         "fetched_at": fetched_at,
     }
+    _save_chats_cache()
     chats = _chats_cache_slice(_CHATS_CACHE[bot]["chats"], limit, offset)
     _record_timing("tg-chats", "miss", (time.monotonic() - _t0) * 1000)
     await _send_json(send, 200, _chats_cache_payload(
@@ -952,13 +990,18 @@ async def _serve_chat(send, bot, params, head_only):
         if not await _driver_idle(bot):
             await _send_json(send, 409, {"status": "error", "code": "driver_busy"}, head_only=head_only)
             return
-    if entry is not None and params.get("fresh") != "1":
+    if entry is not None:
+        # Stale-always (consensus 2026-12-22): a cached page NEVER
+        # blocks behind a turn — fresh=1 and past-max-stale included.
+        # Serve labeled stale + single-flight background refresh; the
+        # client's monotonic merge + bounded fresh retry converge when
+        # the refresh lands. Only a true miss pays the live read.
         age = now - entry["fetched_at"]
-        if age < _CHAT_CACHE_FRESH_SECONDS:
+        if age < _CHAT_CACHE_FRESH_SECONDS and params.get("fresh") != "1":
             _record_timing("tg-chat", "fresh", (time.monotonic() - _t0) * 1000)
             await _send_json(send, 200, dict(entry["payload"], stale=False, cache="fresh"), head_only=head_only)
             return
-        if age < _CHAT_CACHE_MAX_STALE_SECONDS and params.get("prefetch") != "1":
+        if params.get("prefetch") != "1":
             _record_timing("tg-chat", "stale", (time.monotonic() - _t0) * 1000)
             await _send_json(send, 200, dict(
                 entry["payload"], stale=True, cache="stale",
@@ -1025,6 +1068,26 @@ async def _serve_approvals(send, bot, head_only):
 
 
 
+_ATTACHMENT_CACHE = {}
+_ATTACHMENT_CACHE_MAX_BYTES = 64 * 1024 * 1024
+
+
+def _attachment_cache_get(key):
+    entry = _ATTACHMENT_CACHE.get(key)
+    if entry is not None:
+        _ATTACHMENT_CACHE[key] = _ATTACHMENT_CACHE.pop(key)  # LRU touch
+    return entry
+
+
+def _attachment_cache_put(key, mime, raw):
+    _ATTACHMENT_CACHE.pop(key, None)
+    _ATTACHMENT_CACHE[key] = (mime, raw)
+    total = sum(len(v[1]) for v in _ATTACHMENT_CACHE.values())
+    while _ATTACHMENT_CACHE and (len(_ATTACHMENT_CACHE) > 32 or total > _ATTACHMENT_CACHE_MAX_BYTES):
+        old = next(iter(_ATTACHMENT_CACHE))
+        total -= len(_ATTACHMENT_CACHE.pop(old)[1])
+
+
 async def _serve_attachment(send, qs, bot, head_only):
     """Authenticated image proxy: fetch via shim page session, serve bytes.
 
@@ -1032,6 +1095,18 @@ async def _serve_attachment(send, qs, bot, head_only):
     again in driver (https muse.ai or blob: only, size cap)."""
     import base64 as _b64
     url = _first(qs, "url") or ""
+    # Byte cache keyed by bot+URL: blob: URLs die on navigation, but
+    # bytes fetched once (driver caches at scrape time) serve forever.
+    cache_key = hashlib.sha256(("%s\n%s" % (bot, url)).encode()).hexdigest()
+    cached = _attachment_cache_get(cache_key)
+    if cached is not None:
+        mime, raw = cached
+        headers = [(b"content-type", mime.encode()),
+                   (b"content-length", str(len(raw)).encode()),
+                   (b"cache-control", b"private, max-age=3600")]
+        await send({"type": "http.response.start", "status": 200, "headers": headers})
+        await send({"type": "http.response.body", "body": b"" if head_only else raw})
+        return
     proxy = _proxy_url(bot, "/v1/muse/attachment", {"url": url})
     if not proxy:
         await _send_json(send, 400, _error("bad bot"), head_only=head_only)
@@ -1050,6 +1125,7 @@ async def _serve_attachment(send, qs, bot, head_only):
     except Exception:
         await _send_json(send, 502, _error("attachment unavailable"), head_only=head_only)
         return
+    _attachment_cache_put(cache_key, mime, raw)
     headers = [(b"content-type", mime.encode()),
                (b"content-length", str(len(raw)).encode()),
                (b"cache-control", b"private, max-age=3600")]

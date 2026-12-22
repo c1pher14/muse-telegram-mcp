@@ -507,6 +507,8 @@ class MuseDriver {
     this._lastDeltaCount = 0 // assistant-message count at the last read; readDelta() returns what came after
     this._pageCrashed = false // set by the page 'crash' event; a crashed target is not closed, so isRunning must check it
     this._navLock = 0 // >0 while a send is between open and submit; reload/recover navigation is forbidden
+    this._opLabel = 'idle' // current browser op, stamped on framenavigated logs to identify navigation movers
+    this._attachmentCache = new Map() // url -> {mime,b64,bytes,ts}; blob: URLs die on navigation, bytes cached at scrape time survive
     this._sentPromptDigests = new Set() // sha256 digests of prompts sent via _send (shim-origin); a user message whose digest is NOT here was typed in the browser
   }
 
@@ -612,9 +614,26 @@ class MuseDriver {
     this.page = pages.find((p) => p.url().includes('muse.ai')) || pages[0] || (await this.ctx.newPage())
     this._pageCrashed = false
     this.page.on('crash', () => { this._pageCrashed = true })
+    this._instrumentNavigation(this.page)
     this.page.setDefaultTimeout(LAUNCH_TIMEOUT)
     await this.gotoApp()
     return this.page
+  }
+
+  /** Log every main-frame navigation with the op that owned the page.
+   *  Live 2026-12-22: targeted sends moved thread->main ~18s in with no
+   *  log line naming the mover. framenavigated + op label + navLock
+   *  distinguishes SPA redirect (op=send, no driver nav call) from a
+   *  driver goto/reload (op label changes) and read-queue interference. */
+  _instrumentNavigation(page) {
+    if (!page || page.__navInstrumented) return
+    page.__navInstrumented = true
+    page.on('framenavigated', (frame) => {
+      try {
+        if (frame !== page.mainFrame()) return
+        console.log(`[muse-driver] nav url=${frame.url()} op=${this._opLabel} navLock=${this._navLock} ts=${Date.now()}`)
+      } catch {}
+    })
   }
 
   async gotoApp() {
@@ -966,6 +985,7 @@ class MuseDriver {
       /* composer root optional */
     }
     if (stuckBusy) {
+      console.log(`[muse-driver] composer aria-busy stuck url=${p.url()} op=${this._opLabel} navLock=${this._navLock}`)
       if (!allowReload) throw new Error('composer aria-busy stuck at true — refusing reload under targeted send (reload would redirect to main)')
       try { await p.reload({ waitUntil: 'domcontentloaded', timeout: 30000 }) } catch {}
       // intentional: like the Dec 8 path above, a failed re-wait propagates
@@ -1030,6 +1050,7 @@ class MuseDriver {
    * @returns {Promise<{sent:boolean, before:number, t0:number, threadUrl:string}>}
    */
   async _send(prompt, { newThread = false, files, chat } = {}) {
+    this._opLabel = 'send'
     ;({ chat, newThread } = normalizeChatTarget(chat, newThread))
     const hasFiles = Array.isArray(files) && files.length > 0
     if ((!prompt || !prompt.trim()) && !hasFiles) throw new Error('prompt is empty')
@@ -1063,7 +1084,19 @@ class MuseDriver {
           })
         }
         console.log(`[muse-driver] send landed=${p.url()} target=${chat !== undefined ? chat : 'current'} newThread=${newThread}`)
-        try {
+        if (wantUuid) {
+          // Fast targeted path (Apinex consensus 2026-12-22, all four
+          // models): collapse the open->submit window. _openChat already
+          // proved composer-ready on this exact thread; a second
+          // waitForComposer pays the 15s aria-busy loop and the auth
+          // probe adds seconds more — that ~18s window is exactly when
+          // the page moves thread->main. Editor-visible only, then type.
+          await p.locator(SELECTORS.editor).first()
+            .waitFor({ state: 'visible', timeout: 5000 })
+          if (threadUuidFromUrl(p.url()) !== wantUuid) {
+            throw new Error(`chat switch landed on wrong thread before typing: target ${wantUuid}, landed ${p.url()} — refusing to submit ambient`)
+          }
+        } else try {
           await this.waitForComposer()
         } catch (e) {
           // 2026-12-08 (Dex outage): a logged-out session never renders a
@@ -1078,14 +1111,19 @@ class MuseDriver {
         }
 
         // Cold-start readiness gate (2026-11-30): a visible composer is not
+        // (skipped on the targeted fast path: _openChat's composer-ready
+        // proof on the verified thread is the session evidence, and the
+        // auth probe's evaluate+reprobe sleep widens the move window)
         // proof of a live session — on an expired login the page shows a
         // login wall instead. Refuse to type into a logged-out page: a
         // definitive auth failure here is a re-auth job for the owner, not
         // something a retry will fix. A probe that itself errors (status 0)
         // is treated as unknown, not as logged-out.
-        const auth = await this.checkAuth().catch(() => null)
-        if (auth && auth.status !== 0 && !auth.ok) {
-          throw new Error('Muse session is not logged in (auth check failed) — re-authentication needed before turns can run')
+        if (!wantUuid) {
+          const auth = await this.checkAuth().catch(() => null)
+          if (auth && auth.status !== 0 && !auth.ok) {
+            throw new Error('Muse session is not logged in (auth check failed) — re-authentication needed before turns can run')
+          }
         }
 
         // Clear any transient error notice.
@@ -1115,7 +1153,9 @@ class MuseDriver {
         })
         ;({ a: before, u: userBefore } = await countBoth())
         let stablePolls = 0
-        for (let i = 0; i < 10 && stablePolls < 2; i++) {
+        // Targeted path: _openChat already settled on this thread, one
+        // count is the baseline; stable-polling widens the move window.
+        for (let i = 0; !wantUuid && i < 10 && stablePolls < 2; i++) {
           await sleep(500)
           const n = await countBoth()
           if (n.a === before && n.u === userBefore) stablePolls++
@@ -2418,6 +2458,7 @@ class MuseDriver {
   }
 
   async _listChats(query) {
+    if (this._opLabel !== 'send') this._opLabel = 'listChats'
     let p = await this.requirePage()
     await this.gotoApp()
     // Same hydration gate as _openChat: the React sidebar renders its rows
@@ -2535,6 +2576,7 @@ class MuseDriver {
   }
 
   async _openChat(target) {
+    if (this._opLabel !== 'send') this._opLabel = 'openChat'
     // Placeholder (/thread/new) is a provisioning state, not a chat:
     // open a fresh thread instead of switch-confirming against it.
     if (isPlaceholderThreadTarget(target)) return this._newChat()
@@ -2753,6 +2795,7 @@ class MuseDriver {
   }
 
   async _readChat(max = 100, offset = 0, opts = {}) {
+    if (this._opLabel !== 'send') this._opLabel = 'readChat'
     // perf-r7 firstPage: the first paint only needs a viewport-full of
     // the newest messages, not the full 100. The virtualized feed holds
     // ~40 messages per window, so 40 is the paint threshold: if the DOM
@@ -2999,6 +3042,9 @@ class MuseDriver {
     // A first-page read that DID prove the top, or whose sweep found
     // nothing scrollable (maxTop == 0: the window is the whole thread),
     // keeps the exact count.
+    // Capture blob bytes NOW while the minting document is open;
+    // the URLs die on the next navigation (Mini App image 502s).
+    await this._cacheBlobMedia(p, all.flatMap((m) => m.media || []))
     const budgetCut = firstPage && !atTop && all.length < needed && !sweepProvedComplete
     scrollDiag.firstPage = firstPage
     scrollDiag.budgetCut = budgetCut
@@ -3020,27 +3066,97 @@ class MuseDriver {
    *  Mini App image proxy (Apinex consensus: authenticated backend
    *  proxy). Only https muse.ai URLs or blob: (page-scoped) allowed;
    *  size capped; credentials never leave the browser. */
+  /** Cache attachment bytes keyed by URL (bounded). blob: URLs are
+   *  page-scoped and die on ANY navigation (live 2026-12-22: Mini App
+   *  images 502 Failed to fetch after the turn page moved), so bytes
+   *  must be captured while the owning document is alive — at scrape
+   *  time in _readChat/_chatMedia — and served from here afterwards. */
+  _cacheAttachment(url, entry) {
+    if (!url || !entry || !entry.b64) return
+    this._attachmentCache.delete(url)
+    this._attachmentCache.set(url, { ...entry, ts: Date.now() })
+    let total = 0
+    for (const v of this._attachmentCache.values()) total += v.bytes || 0
+    while (this._attachmentCache.size > 24 || total > 64 * 1024 * 1024) {
+      const k = this._attachmentCache.keys().next().value
+      total -= this._attachmentCache.get(k)?.bytes || 0
+      this._attachmentCache.delete(k)
+    }
+  }
+
+  /** Fetch blob: media bytes in the owning document and cache them.
+   *  Called right after a scrape that surfaced the URLs, while the
+   *  page that minted the blobs is still the open document. */
+  async _cacheBlobMedia(p, urls) {
+    const blobs = [...new Set((urls || []).filter((u) => String(u).startsWith('blob:')))]
+      .filter((u) => !this._attachmentCache.has(u)).slice(0, 8)
+    if (!blobs.length) return
+    try {
+      const got = await p.evaluate(async (list) => {
+        const out = []
+        for (const url of list) {
+          try {
+            const res = await fetch(url)
+            if (!res.ok) continue
+            const ab = await res.arrayBuffer()
+            if (ab.byteLength > 15 * 1024 * 1024) continue
+            const bytes = new Uint8Array(ab)
+            let str = ''
+            const CH = 0x8000
+            for (let i = 0; i < bytes.length; i += CH) str += String.fromCharCode.apply(null, bytes.subarray(i, i + CH))
+            out.push({ url, mime: res.headers.get('content-type') || 'application/octet-stream', b64: btoa(str), bytes: bytes.length })
+          } catch {}
+        }
+        return out
+      }, blobs)
+      for (const e of got || []) this._cacheAttachment(e.url, e)
+    } catch {}
+  }
+
   async fetchAttachment(url) {
-    return this._readSerial(async () => {
-      const u = String(url || '')
-      let ok = u.startsWith('blob:')
-      if (!ok) {
-        try { const parsed = new URL(u); ok = parsed.protocol === 'https:' && (parsed.hostname === 'muse.ai' || parsed.hostname.endsWith('.muse.ai')) } catch { ok = false }
+    const u = String(url || '')
+    const hit = this._attachmentCache.get(u)
+    if (hit) return { ok: true, mime: hit.mime, b64: hit.b64, bytes: hit.bytes, cached: true }
+    let ok = u.startsWith('blob:')
+    if (!ok) {
+      try { const parsed = new URL(u); ok = parsed.protocol === 'https:' && (parsed.hostname === 'muse.ai' || parsed.hostname.endsWith('.muse.ai')) } catch { ok = false }
+    }
+    if (!ok) throw new Error('attachment URL not allowed')
+    if (!u.startsWith('blob:')) {
+      // https: context.request shares the profile cookies and never
+      // evaluates/navigates on the turn page (consensus isolation).
+      const p = await this.requirePage()
+      const res = await this.ctx.request.get(u, { timeout: 30000 })
+      if (!res.ok()) throw new Error(`attachment fetch failed: ${res.status()}`)
+      const buf = await res.body()
+      if (buf.length > 15 * 1024 * 1024) throw new Error('attachment fetch failed: 413')
+      const entry = {
+        mime: res.headers()['content-type'] || 'application/octet-stream',
+        b64: buf.toString('base64'), bytes: buf.length,
       }
-      if (!ok) throw new Error('attachment URL not allowed')
+      this._cacheAttachment(u, entry)
+      return { ok: true, ...entry }
+    }
+    // blob: cache miss — only the minting document can fetch it. Try
+    // the current page once; a miss means it navigated away and the
+    // caller must re-read the chat (which re-caches at scrape time).
+    return this._readSerial(async () => {
       const p = await this.requirePage()
       const r = await p.evaluate(async (url) => {
-        const res = await fetch(url, { credentials: 'include' })
-        if (!res.ok) return { ok: false, status: res.status }
-        const ab = await res.arrayBuffer()
-        if (ab.byteLength > 15 * 1024 * 1024) return { ok: false, status: 413 }
-        const bytes = new Uint8Array(ab)
-        let str = ''
-        const CH = 0x8000
-        for (let i = 0; i < bytes.length; i += CH) str += String.fromCharCode.apply(null, bytes.subarray(i, i + CH))
-        return { ok: true, mime: res.headers.get('content-type') || 'application/octet-stream', b64: btoa(str), bytes: bytes.length }
+        try {
+          const res = await fetch(url, { credentials: 'include' })
+          if (!res.ok) return { ok: false, status: res.status }
+          const ab = await res.arrayBuffer()
+          if (ab.byteLength > 15 * 1024 * 1024) return { ok: false, status: 413 }
+          const bytes = new Uint8Array(ab)
+          let str = ''
+          const CH = 0x8000
+          for (let i = 0; i < bytes.length; i += CH) str += String.fromCharCode.apply(null, bytes.subarray(i, i + CH))
+          return { ok: true, mime: res.headers.get('content-type') || 'application/octet-stream', b64: btoa(str), bytes: bytes.length }
+        } catch (e) { return { ok: false, status: 'blob-expired' } }
       }, u)
-      if (!r || !r.ok) throw new Error(`attachment fetch failed: ${(r && r.status) || 'unknown'}`)
+      if (!r || !r.ok) throw new Error(`attachment fetch failed: ${(r && r.status) || 'unknown'} (blob no longer live; re-read chat)`)
+      this._cacheAttachment(u, r)
       return r
     })
   }
