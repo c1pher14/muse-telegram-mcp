@@ -95,3 +95,28 @@ class TestServeChatCacheState(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestStalePaintServer(unittest.TestCase):
+    def setUp(self):
+        mini._CHAT_CACHE.clear()
+        mini._CHAT_CACHE_EPOCH.clear()
+
+    def test_commit_refuses_shorter_page(self):
+        key = ("bot", "Chat A", 100, 0, False)
+        full = {"messages": [{"role": "user", "text": "one"},
+                             {"role": "assistant", "text": "reply1"},
+                             {"role": "user", "text": "two"},
+                             {"role": "assistant", "text": "reply2"}],
+                "count": 4, "openedTarget": "Chat A"}
+        stale = {"messages": [{"role": "user", "text": "one"},
+                              {"role": "user", "text": "two"}],
+                 "count": 2, "openedTarget": "Chat A"}
+        self.assertTrue(mini._chat_cache_commit(key, full, 0))
+        self.assertFalse(mini._chat_cache_commit(key, stale, 0))
+        self.assertEqual(len(mini._CHAT_CACHE[key]["payload"]["messages"]), 4)
+
+    def test_fresh_param_bypasses_stale_serve(self):
+        import inspect
+        src = inspect.getsource(mini._serve_chat)
+        self.assertIn('params.get("fresh") != "1"', src)

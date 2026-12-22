@@ -755,7 +755,7 @@ async def _serve_chats(send, bot, params, head_only):
 
     now = time.time()
     entry = _CHATS_CACHE.get(bot)
-    if entry is not None:
+    if entry is not None and params.get("fresh") != "1":
         age = now - entry["fetched_at"]
         cached_at = _chats_cache_iso(entry["fetched_at"])
         chats = _chats_cache_slice(entry["chats"], limit, offset)
@@ -888,6 +888,19 @@ def _chat_cache_commit(key, parsed, epoch):
     now = time.time()
     if existing is not None and existing["fetched_at"] > now:
         return False
+    # Stale-paint fix (server half): never commit a shorter page over a
+    # longer cached page for the same key — a driver read that raced a
+    # just-finished stream can return pre-reply history, and committing
+    # it made every later stale serve delete the reply client-side.
+    if existing is not None and key[3] == 0:
+        old_msgs = existing["payload"].get("messages") or []
+        new_msgs = parsed.get("messages") or []
+        old_count = existing["payload"].get("count")
+        new_count = parsed.get("count")
+        old_rank = old_count if isinstance(old_count, int) else len(old_msgs)
+        new_rank = new_count if isinstance(new_count, int) else len(new_msgs)
+        if new_rank < old_rank or len(new_msgs) < len(old_msgs):
+            return False
     _CHAT_CACHE[key] = {"payload": parsed, "fetched_at": now}
     while len(_CHAT_CACHE) > _CHAT_CACHE_MAX_ENTRIES:
         oldest = min(_CHAT_CACHE, key=lambda k: _CHAT_CACHE[k]["fetched_at"])
@@ -938,7 +951,7 @@ async def _serve_chat(send, bot, params, head_only):
         if not await _driver_idle(bot):
             await _send_json(send, 409, {"status": "error", "code": "driver_busy"}, head_only=head_only)
             return
-    if entry is not None:
+    if entry is not None and params.get("fresh") != "1":
         age = now - entry["fetched_at"]
         if age < _CHAT_CACHE_FRESH_SECONDS:
             _record_timing("tg-chat", "fresh", (time.monotonic() - _t0) * 1000)
@@ -960,8 +973,16 @@ async def _serve_chat(send, bot, params, head_only):
         else:
             await _send_json(send, 502, _error("shim unreachable"), head_only=head_only)
         return
-    _chat_cache_commit(key, parsed, epoch)
+    committed = _chat_cache_commit(key, parsed, epoch)
     _record_timing("tg-chat", "miss", (time.monotonic() - _t0) * 1000)
+    if not committed and entry is not None and key[3] == 0:
+        # Live read came back shorter than cache (raced a stream):
+        # serve the longer cached page, labeled stale so the client
+        # retries fresh, instead of deleting the reply on screen.
+        await _send_json(send, 200, dict(
+            entry["payload"], stale=True, cache="stale",
+            cached_at=_chats_cache_iso(entry["fetched_at"])), head_only=head_only)
+        return
     await _send_json(send, 200, dict(parsed, stale=False, cache="miss"), head_only=head_only)
 
 

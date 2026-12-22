@@ -59,7 +59,7 @@ const MAX_HISTORY_MESSAGES = 500;
 // index.html carries the same string statically AND in the ?v= query
 // strings; if the stamp on the phone disagrees with the deployed
 // version, the WebView is running stale code. Bump on every deploy.
-const MINIAPP_BUILD = "20261222-miniapp2";
+const MINIAPP_BUILD = "20261222-miniapp3";
 if (typeof window !== "undefined") { try { window.MINIAPP_BUILD = MINIAPP_BUILD; } catch (e) {} }
 
 // --- Round A (Nov 30): native-app platform layer -----------------------
@@ -1103,6 +1103,101 @@ function mergeMessagesByKey(existing, incoming) {
   return { merged: base.concat(added), added: added };
 }
 
+
+// Stale-paint fix: monotonic merge. A stale /tg-chat payload must never
+// delete messages the client already holds (streamed reply, optimistic
+// send confirmed locally, newer cached page). Identity is key when both
+// sides have one, else role+trimmed text (+ts when both carry it, so
+// legitimate repeats survive count-based). Ordering: matched anchors
+// partition both lists; segments between anchors keep local extras in
+// place (U1 A1 U2 A2 merged with stale [U1,U2] stays U1 A1 U2 A2,
+// never U1 U2 A1 A2). Tradeoff, deliberate: without a server seq /
+// tombstones a truly deleted message can survive a merge; losing a
+// live reply (phone proof) is the worse failure.
+function _msgSameIdentity(a, b) {
+  if (!a || !b) return false;
+  const ak = typeof a.key === "string" && a.key !== "" ? a.key : null;
+  const bk = typeof b.key === "string" && b.key !== "" ? b.key : null;
+  if (ak && bk) return ak === bk;
+  const ar = typeof a.role === "string" ? a.role : "";
+  const br = typeof b.role === "string" ? b.role : "";
+  if (ar !== br) return false;
+  const at = typeof a.text === "string" ? a.text.trim() : "";
+  const bt = typeof b.text === "string" ? b.text.trim() : "";
+  if (at !== bt) return false;
+  if (a.ts != null && b.ts != null && String(a.ts) !== String(b.ts)) return false;
+  return true;
+}
+function mergeMonotonicMessages(local, incoming) {
+  const loc = Array.isArray(local) ? local : [];
+  const inc = Array.isArray(incoming) ? incoming : [];
+  if (loc.length === 0) return inc.slice();
+  if (inc.length === 0) return loc.slice();
+  // Greedy in-order anchor matching (count-based for repeats).
+  const anchors = [];
+  let li = 0;
+  for (let ii = 0; ii < inc.length; ii++) {
+    let found = -1;
+    for (let j = li; j < loc.length; j++) {
+      if (_msgSameIdentity(loc[j], inc[ii])) { found = j; break; }
+    }
+    if (found >= 0) { anchors.push([found, ii]); li = found + 1; }
+  }
+  if (anchors.length === 0) {
+    // No overlap: incoming is a different/older window. Keep local
+    // (newer on screen) and append only incoming items not held.
+    return mergeMessagesByKey(loc, inc).merged;
+  }
+  const out = [];
+  let prevL = -1, prevI = -1;
+  for (let a = 0; a <= anchors.length; a++) {
+    const curL = a < anchors.length ? anchors[a][0] : loc.length;
+    const curI = a < anchors.length ? anchors[a][1] : inc.length;
+    // Segment between anchors: local extras first when they sit before
+    // the anchor in local order and incoming segment is empty (stale
+    // case); otherwise incoming segment, then local extras.
+    const incSeg = inc.slice(prevI + 1, curI);
+    const locSeg = loc.slice(prevL + 1, curL);
+    if (incSeg.length === 0) {
+      for (const m of locSeg) out.push(m);
+    } else {
+      for (const m of incSeg) out.push(m);
+      for (const m of locSeg) {
+        if (!incSeg.some(function (x) { return _msgSameIdentity(x, m); })) out.push(m);
+      }
+    }
+    if (a < anchors.length) out.push(inc[curI]); // server copy wins at anchor
+    prevL = curL; prevI = curI;
+  }
+  return out;
+}
+// Snapshot messages currently on screen (incl. streamed bubble, whose
+// text lives in .msg-text, not dataset). Pending outbox bubbles are
+// excluded: renderPendingForCurrentThread owns them.
+function domMessagesSnapshot(container) {
+  const out = [];
+  if (!container || typeof container.querySelectorAll !== "function") return out;
+  try {
+    const nodes = container.querySelectorAll(".msg");
+    for (let i = 0; i < nodes.length; i++) {
+      const el = nodes[i];
+      const d = (el && el.dataset) || {};
+      if (typeof d.msgKey === "string" && d.msgKey.indexOf("pending:") === 0) continue;
+      let text = typeof d.msgText === "string" ? d.msgText : "";
+      if (text === "" && el && typeof el.querySelector === "function") {
+        const t = el.querySelector(".msg-text");
+        if (t) text = t.textContent || "";
+      }
+      if (!text || !text.trim()) continue;
+      const m = { role: typeof d.msgRole === "string" && d.msgRole !== "" ? d.msgRole : "assistant", text: text };
+      if (typeof d.msgKey === "string" && d.msgKey !== "") m.key = d.msgKey;
+      if (typeof d.msgTs === "string" && d.msgTs !== "") m.ts = d.msgTs;
+      out.push(m);
+    }
+  } catch (e) {}
+  return out;
+}
+
 const THREAD_CACHE_MAX = 10;
 const THREAD_CACHE_TTL_MS = 30 * 60 * 1000;
 
@@ -1366,7 +1461,14 @@ function loadPersistedCache() {
 // message — or a whole stale thread — could survive the refresh.
 function cacheThreadReplace(target, messages, data) {
   const k = threadCacheKey(target, data);
-  const res = mergeMessagesByKey([], Array.isArray(messages) ? messages : []);
+  // Stale-paint fix: replace is monotonic against the existing entry —
+  // a stale payload overwriting the cache is how the reply stayed gone
+  // on every return. DOM and cache use the same merge (one reducer).
+  const existing = threadCache[k] || getCachedThread(target);
+  const mergedMsgs = mergeMonotonicMessages(
+    existing && Array.isArray(existing.messages) ? existing.messages : [],
+    Array.isArray(messages) ? messages : []);
+  const res = { merged: mergedMsgs };
   const entry = {
     messages: res.merged, count: null, atTop: false, threadUrl: null, updatedAt: Date.now()
   };
@@ -3546,6 +3648,7 @@ async function loadChat(offset, prepend, opts) {
   params.set("max", String(CHAT_PAGE_SIZE));
   params.set("offset", String(offset));
   if (currentChat) params.set("target", currentChat);
+  if (opts && opts.fresh === true) params.set("fresh", "1");
   let res;
   try {
     // Round B (M7, same as fetchThreadsPage): a 403 here is an expired
@@ -3587,6 +3690,7 @@ async function loadChat(offset, prepend, opts) {
   // a user reading at the bottom landed halfway up the chat. Capture
   // intent BEFORE the wipe and restore after paint below.
   const appendWasNearBottom = shouldStickToBottom();
+  const domSnapshotBeforeReplace = replace && container ? domMessagesSnapshot(container) : [];
   let replaceWasNearBottom = false;
   let replacePrevTop = 0;
   let replacePrevHeight = 0;
@@ -3599,7 +3703,15 @@ async function loadChat(offset, prepend, opts) {
     container.replaceChildren();
   }
   let renderList = messages;
-  if (delta) {
+  if (replace) {
+    // Stale-paint fix: merge server page monotonically over what is on
+    // screen + cached, so stale payloads never delete a reply.
+    const cachedEntry = getCachedThread(requestedChat);
+    const localMsgs = mergeMonotonicMessages(
+      cachedEntry && Array.isArray(cachedEntry.messages) ? cachedEntry.messages : [],
+      domSnapshotBeforeReplace);
+    renderList = mergeMonotonicMessages(localMsgs, messages);
+  } else if (delta) {
     renderList = dedupeAgainstDom(container, messages);
   } else if (prepend) {
     renderList = dedupeAgainstDom(container, messages);
@@ -3688,7 +3800,7 @@ async function loadChat(offset, prepend, opts) {
   // r7: replace mode overwrites the entry wholesale instead of merging,
   // so a stale cached paint cannot survive a fresh server read.
   if (currentChat != null && String(currentChat) !== "") {
-    if (replace) cacheThreadReplace(currentChat, messages, data);
+    if (replace) cacheThreadReplace(currentChat, renderList, data);
     else cacheThread(currentChat, messages, data);
   }
   // Fix round, Bug 4: re-render this thread's still-unconfirmed sends at
@@ -3711,6 +3823,22 @@ async function loadChat(offset, prepend, opts) {
     const s = $("chat-search");
     if (s && String(s.value || "").trim() !== "") filterChatMessages(s.value);
   } catch (e) {}
+  // Stale-paint fix: a stale serve kicked a server background refresh
+  // but nothing repainted when it landed. Retry bounded with fresh=1
+  // (bypasses stale serve) until a non-stale payload arrives; guards
+  // drop the retry if the user switched chats meanwhile.
+  if (data.stale === true && !prepend && !(opts && opts.fresh === true)) {
+    const retries = (opts && typeof opts.staleRetries === "number") ? opts.staleRetries : 0;
+    if (retries < 4) {
+      const retryChat = requestedChat;
+      const retryGen = myGen;
+      setTimeout(function () {
+        if (String(retryChat) !== String(currentChat) || retryGen !== scrollGen || streaming) return;
+        loadChat(0, false, { replace: true, fresh: true, staleRetries: retries + 1 })
+          .catch(function () {});
+      }, 900 * (retries + 1));
+    }
+  }
   return data;
 }
 
@@ -3760,12 +3888,15 @@ async function refreshThreadDelta(target) {
 // server data instead of merely appended to. Same guards/throttle shape
 // as refreshThreadDelta; returns false (not a throw) when it cannot run
 // or the fetch fails, so init() can validate the painted thread.
-async function refreshThreadReplace(target) {
+async function refreshThreadReplace(target, opts) {
   if (!sessionToken || streaming) return false;
   if (String(target) !== String(currentChat)) return false;
   const myGen = scrollGen;
   try {
-    await loadChat(0, false, { replace: true });
+    // Stream-end reconcile passes fresh:true (must not accept stale);
+    // switch reconcile stays SWR-fast and loadChat's stale retry
+    // repaints fresh when the background refresh lands.
+    await loadChat(0, false, { replace: true, fresh: !!(opts && opts.fresh === true) });
     if (myGen !== scrollGen || String(target) !== String(currentChat)) return false;
     return true;
   } catch (e) {
@@ -4193,7 +4324,7 @@ function finalizeTurn(doneEvent) {
   // streamed while the user was in another chat (buffered, unrendered)
   // still loads here, exactly once (replace render dedupes).
   if (!adoptThreadAfterSend && currentChat != null && String(currentChat) !== "") {
-    try { refreshThreadReplace(currentChat).catch(function () {}); } catch (e) {}
+    try { refreshThreadReplace(currentChat, { fresh: true }).catch(function () {}); } catch (e) {}
   }
   if (adoptThreadAfterSend) {
     adoptThreadAfterSend = false;
@@ -4960,6 +5091,7 @@ async function loadMedia() {
   params.set("token", sessionToken);
   params.set("download", "1");
   if (currentChat) params.set("target", currentChat);
+  if (opts && opts.fresh === true) params.set("fresh", "1");
   const res = await fetchWithReauth(function () {
     params.set("token", sessionToken);
     return "/tg-media?" + params.toString();
@@ -6099,6 +6231,8 @@ const miniAppExports = {
   readLastThreadSync: readLastThreadSync,
   refreshThreadReplace: refreshThreadReplace,
   cacheThreadReplace: cacheThreadReplace,
+  mergeMonotonicMessages: mergeMonotonicMessages,
+  domMessagesSnapshot: domMessagesSnapshot,
   loadPersistedCache: loadPersistedCache,
   persistThreadEntry: persistThreadEntry,
   persistThreadsList: persistThreadsList,
