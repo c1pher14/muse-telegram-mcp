@@ -952,6 +952,9 @@ def _muse_chat_unlocked(prompt, timeout=300, new_thread=False, chat=None, files=
     }
     if files:
         payload["files"] = files
+    if _is_placeholder_thread_target(chat):
+        chat = None
+        new_thread = True
     headers = {"Content-Type": "application/json"}
     if new_thread:
         headers["x-muse-thread"] = "new"
@@ -1114,6 +1117,9 @@ def muse_send(prompt, new_thread=False, chat=None, files=None, state=None):
     Returns the send record ({before, userBefore, t0, threadUrl}). The
     reply is collected later with muse_wait(). Raises on failure.
     """
+    if _is_placeholder_thread_target(chat):
+        chat = None
+        new_thread = True
     payload = {"prompt": prompt, "new_thread": bool(new_thread)}
     if chat is not None:
         payload["chat"] = chat
@@ -1220,10 +1226,12 @@ def _sanitize_activity(lines):
 
 
 def _open_in_claude_keyboard(thread_url):
-    if thread_url and str(thread_url).startswith("https://") \
-            and "/thread/" in str(thread_url):
+    # Real threads only: a /thread/new placeholder button would open a
+    # fresh empty thread, not this turn's chat.
+    real = _real_thread_url(thread_url)
+    if real:
         return {"inline_keyboard": [[
-            {"text": "Open in Muse", "url": str(thread_url)}]]}
+            {"text": "Open in Muse", "url": real}]]}
     return None
 
 
@@ -1554,6 +1562,65 @@ def deliver_bubbles(chat_id, bubbles, message_id=None, stream_out=None,
                              sent_at_out=sent_at_out)
 
 
+# A freshly provisioned Muse thread reports https://muse.ai/thread/new
+# at send time; the real /thread/<uuid> URL only exists once the turn
+# lands. Persisting the placeholder as the isolation mapping made every
+# later turn target /thread/new again (endless new threads, then a
+# chat-switch-confirm HTTP 500 on the voice path — live 2026-12-21).
+# Only a /thread/<uuid> URL may ever be stored as a chat's thread.
+_THREAD_UUID_RE = re.compile(
+    r"^(https?://[^/]+)/thread/"
+    r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"
+    r"(?:[/?#].*)?$", re.IGNORECASE)
+
+
+def _real_thread_url(url):
+    """Canonical /thread/<uuid> URL, or None for placeholders
+    (/thread/new), bare app URLs, titles, and anything else."""
+    if not isinstance(url, str):
+        return None
+    m = _THREAD_UUID_RE.match(url.strip())
+    if not m:
+        return None
+    return "%s/thread/%s" % (m.group(1), m.group(2).lower())
+
+
+def _is_placeholder_thread_target(chat):
+    """True for a thread URL that is not a real thread (e.g. /thread/new).
+    Titles/indexes are not placeholders; they are explicit user targets."""
+    return (isinstance(chat, str) and "/thread/" in chat
+            and _real_thread_url(chat) is None)
+
+
+def _capture_dedicated_thread(state, chat_id, route_key, candidate,
+                              expected=None):
+    """Persist candidate as chat_id's dedicated thread iff it is a real
+    /thread/<uuid> URL. Returns the real URL or None. A real URL that
+    differs from a real expected target fails loud (wrong-thread landing
+    must never be read or stored); a placeholder candidate is refused
+    quietly so the wait loop can capture the landed URL later."""
+    real = _real_thread_url(candidate)
+    if real is None:
+        return None
+    expected_real = _real_thread_url(expected)
+    if expected_real and expected_real != real:
+        raise RuntimeError(
+            "isolation: prompt for chat %s landed on %s, expected %s"
+            % (chat_id, real, expected_real))
+    if state is None or chat_id is None:
+        return real
+    with _STATE_LOCK:
+        entry = _chat_thread_entry(
+            state, chat_id, {"key": route_key} if route_key else None)
+        if entry.get("chat") != real or entry.get("new_thread"):
+            entry["chat"] = real
+            entry["new_thread"] = False
+            save_state(state)
+            log.info("isolation: chat %s -> dedicated thread %s",
+                     route_key or chat_id, real)
+    return real
+
+
 def muse_turn_bubbles(prompt, new_thread=False, chat=None, files=None, state=None, chat_id=None, budget_s=_LONG_TURN_BUDGET_S, turn_token=None, route_key=None, stream_out=None, reply_to_message_id=None):
     """Send a prompt and wait for the full reply (serialized: one turn at a time on the shared browser)."""
     with _MUSE_TURN_LOCK:
@@ -1575,6 +1642,14 @@ def _muse_turn_bubbles_unlocked(prompt, new_thread=False, chat=None, files=None,
     returned. Raises on send/wait failure (the caller sends the error
     reply as before).
     """
+    # Placeholder target (legacy /thread/new mapping, or a caller that
+    # captured the send-time URL): never chat-switch against it —
+    # provision once and capture the real landed thread id below.
+    if _is_placeholder_thread_target(chat):
+        log.warning("isolation: placeholder thread target %s for chat %s; "
+                    "provisioning a dedicated thread instead", chat, chat_id)
+        chat = None
+        new_thread = True
     # Isolation re-resolve at send time (turns are serialized, so a
     # provisioning first turn has captured its thread by now): a mapped
     # chat always targets its dedicated thread; an unmapped chat always
@@ -1582,8 +1657,8 @@ def _muse_turn_bubbles_unlocked(prompt, new_thread=False, chat=None, files=None,
     if state is not None and chat_id is not None and not new_thread and chat is None:
         with _STATE_LOCK:
             _e = _chat_thread_entry(state, chat_id, {"key": route_key} if route_key else None)
-            if _e.get("chat"):
-                chat = _e["chat"]
+            if _real_thread_url(_e.get("chat")):
+                chat = _real_thread_url(_e["chat"])
             else:
                 new_thread = True
     # Retry transient send failures (same policy as _muse_chat_unlocked): a
@@ -1639,26 +1714,24 @@ def _muse_turn_bubbles_unlocked(prompt, new_thread=False, chat=None, files=None,
     thread_url = (send or {}).get("threadUrl") if isinstance(send, dict) else None
     # Isolation capture/assert: record the dedicated thread for this
     # Telegram chat, and fail loud if a mapped chat's prompt landed on
-    # a different thread (never read/deliver another chat's reply).
+    # a different real thread (never read/deliver another chat's reply).
+    # A provisioning send reports /thread/new here — that placeholder is
+    # NEVER persisted; _muse_wait_loop captures the real landed
+    # /thread/<uuid> from the wait result as the turn progresses.
     if state is not None and chat_id is not None and thread_url:
-        if isinstance(chat, str) and chat.startswith("http") and \
-                chat.rstrip("/") != str(thread_url).rstrip("/"):
-            raise RuntimeError(
-                "isolation: prompt for chat %s landed on %s, expected %s"
-                % (chat_id, thread_url, chat))
-        if "/thread/" not in str(thread_url):
-            log.warning("isolation: refusing to persist non-thread URL %s for chat %s",
-                        thread_url, chat_id)
+        captured = _capture_dedicated_thread(
+            state, chat_id, route_key, thread_url, expected=chat)
+        if captured:
+            thread_url = captured
+        elif _real_thread_url(chat):
+            # Mapped chat, send-time URL not yet the real thread (page
+            # still navigating): keep the known-good target for the
+            # wait loop's pending/activity bookkeeping.
+            thread_url = _real_thread_url(chat)
         else:
-          with _STATE_LOCK:
-            _entry = _chat_thread_entry(
-                state, chat_id, {"key": route_key} if route_key else None)
-            if _entry.get("chat") != thread_url:
-                _entry["chat"] = thread_url
-                _entry["new_thread"] = False
-                save_state(state)
-                log.info("isolation: chat %s -> dedicated thread %s",
-                         route_key or chat_id, thread_url)
+            log.info("isolation: send-time thread URL %s for chat %s is "
+                     "not a real thread yet; capturing landed URL in wait",
+                     thread_url, chat_id)
     if isinstance(send, dict) and send.get("sent") is False:
         # The prompt never left the composer (e.g. a cold browser + new
         # thread where typing went nowhere). All 3 send attempts exhausted.
@@ -1675,15 +1748,40 @@ def _muse_turn_bubbles_unlocked(prompt, new_thread=False, chat=None, files=None,
     # Typing starts only now: prompt submitted, turn actually running.
     typing = TypingHeartbeat(chat_id).start()
     try:
-        return _muse_wait_loop(prompt, send, thread_url, started,
-                               state, chat_id, budget_s, turn_token,
-                               typing, streamer=streamer)
+        bubbles, completed = _muse_wait_loop(
+            prompt, send, thread_url, started,
+            state, chat_id, budget_s, turn_token,
+            typing, streamer=streamer, route_key=route_key,
+            expected_chat=chat)
     finally:
         typing.stop()
+    # Last-resort capture: turn completed but no wait burst ever carried
+    # a real thread URL (older shim). The turn lock is still held, so
+    # the browser is still on this turn's thread — query its current
+    # URL from shim health and capture iff it is a real thread. Never
+    # persist a placeholder; if this also fails the entry stays
+    # unmapped and the next turn provisions again rather than targeting
+    # /thread/new.
+    if completed and state is not None and chat_id is not None:
+        with _STATE_LOCK:
+            _e = _chat_thread_entry(
+                state, chat_id, {"key": route_key} if route_key else None)
+            _mapped = _real_thread_url(_e.get("chat"))
+        if not _mapped:
+            try:
+                _capture_dedicated_thread(
+                    state, chat_id, route_key,
+                    (muse_health(timeout=10) or {}).get("url"),
+                    expected=chat)
+            except Exception as e:
+                log.warning("isolation: health-URL capture failed for "
+                            "chat %s: %s", chat_id, e)
+    return bubbles, completed
 
 
 def _muse_wait_loop(prompt, send, thread_url, started, state, chat_id,
-                    budget_s, turn_token, typing, streamer=None):
+                    budget_s, turn_token, typing, streamer=None,
+                    route_key=None, expected_chat=None):
     noted = False
     prompt_confirmed = False
     typing_on = True
@@ -1707,7 +1805,7 @@ def _muse_wait_loop(prompt, send, thread_url, started, state, chat_id,
             if state is not None:
                 state["relay_pending_turn"] = {
                     "turn_token": turn_token,
-                    "thread_url": thread_url or state.get("relay_thread_url"),
+                    "thread_url": _real_thread_url(thread_url) or _real_thread_url(state.get("relay_thread_url")),
                     "since": int(started),
                 }
                 if chat_id is not None:
@@ -1716,6 +1814,20 @@ def _muse_wait_loop(prompt, send, thread_url, started, state, chat_id,
             log.warning("muse_wait transport failed but turn may be live: left relay_pending_turn so a late reply is delivered")
             status.finish()
             raise
+        # Capture the landed dedicated thread as soon as any wait burst
+        # carries a real /thread/<uuid> (provisioning turns start on
+        # /thread/new; the UUID appears once the turn lands). Wrong-
+        # thread landing fails loud via _capture_dedicated_thread.
+        if isinstance(r, dict) and r.get("threadUrl"):
+            try:
+                _landed = _capture_dedicated_thread(
+                    state, chat_id, route_key, r.get("threadUrl"),
+                    expected=expected_chat or thread_url)
+            except Exception:
+                status.finish()
+                raise
+            if _landed:
+                thread_url = _landed
         if isinstance(r, dict) and r.get("error") and not r.get("reply") and not r.get("messages"):
             err = str(r.get("error"))
             _MUSE_STATUS.update({"ok": False, "error": err[:200],
@@ -1732,7 +1844,7 @@ def _muse_wait_loop(prompt, send, thread_url, started, state, chat_id,
                 # strictly better than losing it.
                 state["relay_pending_turn"] = {
                     "turn_token": turn_token,
-                    "thread_url": thread_url or state.get("relay_thread_url"),
+                    "thread_url": _real_thread_url(thread_url) or _real_thread_url(state.get("relay_thread_url")),
                     "since": int(started),
                 }
                 if chat_id is not None:
@@ -1784,7 +1896,7 @@ def _muse_wait_loop(prompt, send, thread_url, started, state, chat_id,
             if state is not None:
                 state["relay_pending_turn"] = {
                     "turn_token": turn_token,
-                    "thread_url": thread_url or state.get("relay_thread_url"),
+                    "thread_url": _real_thread_url(thread_url) or _real_thread_url(state.get("relay_thread_url")),
                     "since": int(started),
                 }
                 if chat_id is not None:
@@ -2272,6 +2384,17 @@ def _chat_thread_entry(state, chat_id, meta=None):
     # were the ambient/main-chat bug. Force a dedicated thread.
     if not entry.get("chat") and not entry.get("new_thread"):
         entry["new_thread"] = True
+    # Migration: a stored chat that is not a real /thread/<uuid> is not
+    # a mapping — /thread/new placeholders (persisted at send time
+    # before the landed UUID was captured) and /open titles both land
+    # here. Treat as unmapped: provision once on the next turn and
+    # capture the real id, instead of targeting the placeholder (or a
+    # stale title) forever.
+    if entry.get("chat") and not _real_thread_url(entry["chat"]):
+        entry["chat"] = None
+        entry["new_thread"] = True
+    elif entry.get("chat"):
+        entry["chat"] = _real_thread_url(entry["chat"])
     return entry
 
 
@@ -2280,11 +2403,12 @@ def _route_for_thread_url(state, thread_url):
     Returns (route_key, entry) or (None, None). Normalizes trailing /."""
     if not thread_url:
         return None, None
-    want = str(thread_url).rstrip("/")
+    want = _real_thread_url(thread_url)
+    if not want:
+        return None, None
     for key, entry in (state.get("chat_threads") or {}).items():
-        if isinstance(entry, dict) and entry.get("chat"):
-            if str(entry["chat"]).rstrip("/") == want:
-                return key, entry
+        if isinstance(entry, dict) and _real_thread_url(entry.get("chat")) == want:
+            return key, entry
     return None, None
 
 def text_digest(text):
@@ -3802,8 +3926,18 @@ def handle_command(cmd, arg, chat_id, state):
                 header = f"Opened '{target}'. Recent messages:"
             send_reply(chat_id, header + "\n\n" + "\n\n".join(lines))
             if page == 1:
-                _chat_thread_entry(state, chat_id)["chat"] = target
-                save_state(state)
+                # Persist only the landed real thread URL, never the
+                # typed name/index (a non-UUID "chat" is not a mapping
+                # and _chat_thread_entry migrates it back to unmapped).
+                _landed = None
+                if isinstance(data, dict):
+                    _landed = (_real_thread_url(data.get("landedUrl"))
+                               or _real_thread_url(data.get("threadUrl")))
+                if _landed:
+                    _e = _chat_thread_entry(state, chat_id)
+                    _e["chat"] = _landed
+                    _e["new_thread"] = False
+                    save_state(state)
         except Exception as e:
             send_reply(chat_id, f"Couldn't open '{arg}': {e}")
         return True

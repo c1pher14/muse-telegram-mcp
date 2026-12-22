@@ -141,6 +141,21 @@ export function cleanThreadTitle(raw) {
   return t
 }
 
+// A provisioning turn starts on https://muse.ai/thread/new; only
+// /thread/<uuid> is a real thread. A placeholder target must be treated
+// as "new thread", never chat-switch-confirmed against (live
+// 2026-12-21: persisted /thread/new mapping -> HTTP 500
+// 'chat switch did not confirm'). Pure + exported for tests.
+export const REAL_THREAD_URL_RE = /^https?:\/\/[^/]+\/thread\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:[/?#].*)?$/i
+export function isPlaceholderThreadTarget(target) {
+  return typeof target === 'string' && target.includes('/thread/')
+    && !REAL_THREAD_URL_RE.test(target.trim())
+}
+export function normalizeChatTarget(chat, newThread = false) {
+  if (isPlaceholderThreadTarget(chat)) return { chat: undefined, newThread: true }
+  return { chat, newThread: !!newThread }
+}
+
 export const promptDigest = (text) => {
   let t = String(text || '').trim()
   // Strip trailing reaction/emoji + whitespace runs: the app renders
@@ -866,6 +881,7 @@ class MuseDriver {
    * @returns {Promise<{sent:boolean, before:number, t0:number, threadUrl:string}>}
    */
   async _send(prompt, { newThread = false, files, chat } = {}) {
+    ;({ chat, newThread } = normalizeChatTarget(chat, newThread))
     const hasFiles = Array.isArray(files) && files.length > 0
     if ((!prompt || !prompt.trim()) && !hasFiles) throw new Error('prompt is empty')
     const p = await this.requirePage()
@@ -2317,6 +2333,9 @@ class MuseDriver {
   }
 
   async _openChat(target) {
+    // Placeholder (/thread/new) is a provisioning state, not a chat:
+    // open a fresh thread instead of switch-confirming against it.
+    if (isPlaceholderThreadTarget(target)) return this._newChat()
     const p = await this.requirePage()
     const beforeUrl = p.url()
     // perf-r7: the thread-switch readiness gate (replaces the old fixed

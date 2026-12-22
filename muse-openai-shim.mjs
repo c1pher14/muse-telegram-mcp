@@ -25,7 +25,7 @@
  * ------------------------------------------------------------------
  */
 import http from 'node:http'
-import { driver } from './muse-driver.mjs'
+import { driver, normalizeChatTarget } from './muse-driver.mjs'
 
 const PORT = Number(process.env.MUSE_SHIM_PORT || 8787)
 const HOST = process.env.MUSE_SHIM_HOST || '127.0.0.1'
@@ -234,7 +234,7 @@ async function handleChat(req, res, body) {
   const timeoutMs = clampTimeoutMs(Number(req.headers['x-muse-timeout-ms']) || DEFAULT_TIMEOUT_MS, DEFAULT_TIMEOUT_MS)
   // Default: continue the current Muse thread and rely on the full transcript we send.
   // Send header `x-muse-thread: new` to start a fresh thread instead.
-  const newThread = req.headers['x-muse-thread'] === 'new'
+  let newThread = req.headers['x-muse-thread'] === 'new'
   const prompt = buildPrompt(body)
   const wantTools = Array.isArray(body.tools) && body.tools.length > 0 && body.tool_choice !== 'none'
   const stream = body.stream === true
@@ -245,6 +245,9 @@ async function handleChat(req, res, body) {
     if (!s) chat = undefined
     else if (/^\d+$/.test(s)) chat = Number(s)
   }
+  // /thread/new placeholder target = provision a new thread, never a
+  // chat switch against the placeholder.
+  ;({ chat, newThread } = normalizeChatTarget(chat, newThread))
 
   log(`chat model=${model} stream=${stream} tools=${wantTools} files=${files.length} target=${chat !== undefined ? chat : 'current'} newThread=${newThread} promptChars=${prompt.length}`)
 
@@ -637,13 +640,14 @@ export function startShim({ port = PORT, host = HOST } = {}) {
         const raw = await readBody(req)
         let body
         try { body = JSON.parse(raw || '{}') } catch { return sendError(res, 400, 'Invalid JSON body') }
-        const newThread = req.headers['x-muse-thread'] === 'new' || body.new_thread === true
+        let newThread = req.headers['x-muse-thread'] === 'new' || body.new_thread === true
         let chat = req.headers['x-muse-chat'] !== undefined ? req.headers['x-muse-chat'] : body.chat
         if (typeof chat === 'string') {
           const s = chat.trim()
           if (!s) chat = undefined
           else if (/^\d+$/.test(s)) chat = Number(s)
         }
+        ;({ chat, newThread } = normalizeChatTarget(chat, newThread))
         log(`send target=${chat !== undefined ? chat : 'current'} newThread=${newThread} promptChars=${(body.prompt || '').length}`)
         const data = await driver.send(body.prompt || '', { newThread, files: body.files, chat })
         res.writeHead(200, { 'Content-Type': 'application/json', ...CORS_HEADERS })

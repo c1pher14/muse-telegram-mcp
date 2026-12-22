@@ -62,7 +62,7 @@ class ActivityTest(unittest.TestCase):
         self.assertEqual(self.tg.calls, [])
 
     def test_status_send_edit_throttle_delete(self):
-        s = d.ActivityStatus(42, "https://muse.ai/thread/abc")
+        s = d.ActivityStatus(42, "https://muse.ai/thread/11111111-1111-4111-8111-111111111111")
         s.update(["Searching"], elapsed_s=40, now=1000)
         sends = self.tg.of("sendMessage")
         self.assertEqual(len(sends), 1)
@@ -94,7 +94,7 @@ class ActivityTest(unittest.TestCase):
         d._APPROVAL_NOTE_DEDUPE.clear()
         d.muse_get = lambda path, timeout=30: {
             "approval": "Run a command?", "buttons": ["Approve", "Deny"],
-            "threadUrl": "https://muse.ai/thread/abc"}
+            "threadUrl": "https://muse.ai/thread/11111111-1111-4111-8111-111111111111"}
         try:
             d.check_approval_note(42)
             d.check_approval_note(42)  # turn-end re-check: no re-send
