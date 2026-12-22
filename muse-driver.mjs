@@ -1155,6 +1155,8 @@ class MuseDriver {
         // be 0 on a virtualised transcript and the wait then returns
         // the PREVIOUS reply as fresh (live drill 2026-12-22).
         ;({ a: before, u: userBefore } = await countBoth())
+        const baselineLastText = this._baselineLastText = await p.locator(SELECTORS.assistant).last()
+          .evaluate((el) => (el.innerText || '').replace(/^(Assistant message:)\s*/i, '').trim()).catch(() => '')
         let stablePolls = 0
         // Targeted path: _openChat already settled on this thread, one
         // count is the baseline; stable-polling widens the move window.
@@ -1191,7 +1193,7 @@ class MuseDriver {
         // loop below only marks it sent when the stop button is observed, and
         // a fast reply means the send button gets clicked a second time.
         hadContent = hadText || hasFiles
-        return { before, userBefore, t0, hadContent }
+        return { before, userBefore, t0, hadContent, baselineLastText }
       }
       if (wantUuid) {
         await submitOnTargetThread({
@@ -1239,7 +1241,7 @@ class MuseDriver {
     // virtualised window.
     await this._scrollToNewest(p)
 
-    this._pending = { before, userBefore, t0, prompt, promptDigest: prompt ? promptDigest(prompt) : null, promptConfirmed: false, promptCheckMisses: 0, targetUuid: wantUuid || null }
+    this._pending = { before, userBefore, t0, prompt, promptDigest: prompt ? promptDigest(prompt) : null, promptConfirmed: false, promptCheckMisses: 0, targetUuid: wantUuid || null, baselineLastText: this._baselineLastText || '' }
     // Record the prompt so _readDelta can tell a shim-sent prompt from one
     // the owner typed in the browser. Bounded: oldest digests evicted.
     if (prompt) {
@@ -1425,25 +1427,20 @@ class MuseDriver {
       )
     }
 
-    const sentDigest2 = pendingPrompt.promptDigest || (pendingPrompt.prompt ? promptDigest(pendingPrompt.prompt) : null)
     while (Date.now() < deadline) {
       if (!(await guardTarget())) return deadResult()
-      if (sentDigest2) {
-        const lastUserText = await p.locator(SELECTORS.user).last()
-          .evaluate((el) => (el.innerText || '').replace(/^(You:|User message:)\s*/i, '').trim()).catch(() => '')
-        if (!lastUserText || promptDigest(lastUserText) !== sentDigest2) {
-          await this._scrollToNewest(p).catch(() => {})
-          await sleep(300)
-          continue
-        }
-      }
       // count() returns 1 for a mounted-but-hidden button; isVisible()
       // is the actual "is a turn running" signal.
       const stop = await p.locator(SELECTORS.stopButton).first().isVisible().catch(() => false)
       if (stop) started = true
       const items = await readWindow()
-      if (items.length) {
-        const txt = items[items.length - 1]
+      // Never return the pre-send last reply as fresh (baseline count
+      // can be 0 on an unmounted transcript, live drill 2026-12-22).
+      const freshItems = pendingPrompt.baselineLastText
+        ? items.filter((t) => t !== pendingPrompt.baselineLastText)
+        : items
+      if (freshItems.length) {
+        const txt = freshItems[freshItems.length - 1]
         if (txt !== lastText) {
           lastText = txt
           stableSince = Date.now()
@@ -1466,7 +1463,9 @@ class MuseDriver {
     // timeout keep it so a later wait() call resumes this turn.
     if (!timedOut) this._pending = null
 
-    const items = await readWindow()
+    const rawItems = await readWindow()
+    const items = pendingPrompt.baselineLastText
+      ? rawItems.filter((t) => t !== pendingPrompt.baselineLastText) : rawItems
     const reply = (items.length ? items[items.length - 1] : lastText).trim()
     const needsApproval = (await p.locator(SELECTORS.approvalStack).count()) > 0
     const activity = timedOut ? await this._activity(p) : []
