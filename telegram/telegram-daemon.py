@@ -528,8 +528,12 @@ class _ShardExecutor:
                                            thread_name_prefix=f"muse-turn-{i}")
                         for i in range(shards)]
 
-    def submit(self, route_key, fn, *args, **kwargs):
-        idx = _zlib.crc32(str(route_key).encode()) % len(self._shards)
+    # shard_key/fn are positional-only: worker kwargs (e.g.
+    # process_text_turn's route_key=) must pass through untouched.
+    # Naming the first param route_key crashed every text turn with
+    # "got multiple values for argument 'route_key'" (2026-12-21).
+    def submit(self, shard_key, fn, /, *args, **kwargs):
+        idx = _zlib.crc32(str(shard_key).encode()) % len(self._shards)
         return self._shards[idx].submit(fn, *args, **kwargs)
 
 

@@ -77,6 +77,50 @@ class TestShardOrdering(unittest.TestCase):
         self.assertIs(ex._shards[idx], ex._shards[idx])
 
 
+class TestMainLoopSubmitShapes(unittest.TestCase):
+    """Regression 2026-12-21: _ShardExecutor.submit's first param was
+    named route_key, so the main loop's text submit (which passes
+    route_key= through to process_text_turn) raised TypeError and
+    every text DM died with no ack/typing/reply. Exercise the exact
+    submit shapes main() uses for text/voice/media."""
+
+    def test_text_submit_with_route_key_kwarg(self):
+        captured = {}
+
+        def fake_process_text_turn(chat_id, prompt, message_id, batch_offset,
+                                   prompts, voice_once, new_thread, chat,
+                                   state, received_at, ack_at,
+                                   batch_offsets=None, route_key=None):
+            captured.update(chat_id=chat_id, prompt=prompt,
+                            batch_offsets=batch_offsets, route_key=route_key)
+            return "ok"
+
+        key = "123456789"
+        fut = daemon._TURN_EXECUTOR.submit(
+            key, fake_process_text_turn,
+            123456789, "Hi", 5, 10, ["Hi"], False, False, None, {},
+            1.0, 2.0,
+            batch_offsets=[10],
+            route_key=key,
+        )
+        self.assertEqual(fut.result(timeout=5), "ok")
+        self.assertEqual(captured["route_key"], key)
+        self.assertEqual(captured["batch_offsets"], [10])
+        self.assertEqual(captured["prompt"], "Hi")
+
+    def test_voice_and_media_submit_shapes(self):
+        seen = []
+        fut = daemon._TURN_EXECUTOR.submit(
+            "chat-A", lambda *a: seen.append(("voice", a)),
+            {"message": {}}, 7, "file1", 5, 42, {})
+        fut.result(timeout=5)
+        fut = daemon._TURN_EXECUTOR.submit(
+            "chat-A", lambda *a: seen.append(("media", a)),
+            {"message": {}}, 7, "prompt", [], 5, 42, {})
+        fut.result(timeout=5)
+        self.assertEqual([k for k, _ in seen], ["voice", "media"])
+
+
 class TestVoiceWorkerOffLoop(unittest.TestCase):
     def test_voice_turn_runs_as_worker_and_marks_offset(self):
         orig = {n: getattr(daemon, n) for n in
