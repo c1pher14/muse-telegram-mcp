@@ -1628,7 +1628,23 @@ def muse_turn_bubbles(prompt, new_thread=False, chat=None, files=None, state=Non
         # The live path previously never touched the flag; keep /status accurate while this turn runs.
         _TURN_STATUS.update({"in_turn": True, "started_at": int(time.time())})
         try:
-            return _muse_turn_bubbles_unlocked(prompt, new_thread=new_thread, chat=chat, files=files, state=state, chat_id=chat_id, budget_s=budget_s, turn_token=turn_token, route_key=route_key, stream_out=stream_out, reply_to_message_id=reply_to_message_id)
+            try:
+                return _muse_turn_bubbles_unlocked(prompt, new_thread=new_thread, chat=chat, files=files, state=state, chat_id=chat_id, budget_s=budget_s, turn_token=turn_token, route_key=route_key, stream_out=stream_out, reply_to_message_id=reply_to_message_id)
+            except Exception as e:
+                # Dead dedicated thread discovered in wait (submit landed,
+                # SPA redirected to main, reply unreadable there): clear
+                # mapping and resend once into a fresh dedicated thread.
+                # The dead thread is inaccessible, so no duplicate reply
+                # can surface. Never fall back to ambient/main.
+                if "dedicated thread dead" not in str(e).lower() or state is None or chat_id is None:
+                    raise
+                log.warning("isolation: dedicated thread dead for chat %s; provisioning fresh and resending", chat_id)
+                with _STATE_LOCK:
+                    _e = _chat_thread_entry(state, chat_id, {"key": route_key} if route_key else None)
+                    _e["chat"] = None
+                    _e["new_thread"] = True
+                    save_state(state)
+                return _muse_turn_bubbles_unlocked(prompt, new_thread=True, chat=None, files=files, state=state, chat_id=chat_id, budget_s=budget_s, turn_token=turn_token, route_key=route_key, stream_out=stream_out, reply_to_message_id=reply_to_message_id)
         finally:
             _TURN_STATUS.update({"in_turn": False, "started_at": 0})
 
@@ -1675,7 +1691,12 @@ def _muse_turn_bubbles_unlocked(prompt, new_thread=False, chat=None, files=None,
             # Deleted dedicated thread: clear mapping, provision fresh
             # once — never fall back to ambient/main.
             if isinstance(chat, str) and chat.startswith("http") and _attempt == 0 and \
-                    any(w in str(e).lower() for w in ("404", "not found", "no such", "deleted")):
+                    any(w in str(e).lower() for w in ("404", "not found", "no such", "deleted",
+                        "dedicated thread dead", "landed on wrong thread before submit")):
+                # Wrong-thread-before-submit after the driver's 3 bounded
+                # attempts = the mapped thread itself redirects to main
+                # (dead thread, live 2026-12-22 thread 66a0; healthy
+                # threads stay put). Provision fresh, never ambient.
                 log.warning("isolation: dedicated thread gone for chat %s; provisioning fresh", chat_id)
                 if state is not None and chat_id is not None:
                     with _STATE_LOCK:

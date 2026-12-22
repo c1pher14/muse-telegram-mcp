@@ -1234,7 +1234,7 @@ class MuseDriver {
     // virtualised window.
     await this._scrollToNewest(p)
 
-    this._pending = { before, userBefore, t0, prompt, promptDigest: prompt ? promptDigest(prompt) : null, promptConfirmed: false, promptCheckMisses: 0 }
+    this._pending = { before, userBefore, t0, prompt, promptDigest: prompt ? promptDigest(prompt) : null, promptConfirmed: false, promptCheckMisses: 0, targetUuid: wantUuid || null }
     // Record the prompt so _readDelta can tell a shim-sent prompt from one
     // the owner typed in the browser. Bounded: oldest digests evicted.
     if (prompt) {
@@ -1304,6 +1304,20 @@ class MuseDriver {
    */
   async _waitForReply({ timeoutMs = 240000, onDelta, before, t0, userBefore } = {}) {
     const p = await this.requirePage()
+    // Dead/redirecting thread guard: SPA can move thread->main ~10s
+    // after a verified submit (live 2026-12-22, thread 66a0). Reading
+    // the reply from main returns another chat's text. Re-open the
+    // target; if it will not stay, fail loud as dead-thread so the
+    // daemon provisions a fresh dedicated thread — never read ambient.
+    const pendingTarget = this._pending && this._pending.targetUuid
+    if (pendingTarget && threadUuidFromUrl(p.url()) !== pendingTarget) {
+      console.log(`[muse-driver] wait page moved off target landed=${p.url()} target=${pendingTarget} — re-opening`)
+      await this._openChat(`${APP_ORIGIN}/thread/${pendingTarget}`).catch(() => {})
+      if (threadUuidFromUrl(p.url()) !== pendingTarget) {
+        return { reply: '', messages: [], threadUrl: p.url(), elapsedMs: 0,
+          error: `dedicated thread dead: target ${pendingTarget} redirects to ${p.url()} — refusing to read ambient` }
+      }
+    }
     const pending = this._pending || {}
     if (before === undefined && pending.before === undefined) {
       return { reply: '', messages: [], threadUrl: p.url(), elapsedMs: 0, error: 'waitForReply called with no pending send — call muse_send first' }
