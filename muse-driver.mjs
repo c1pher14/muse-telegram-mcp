@@ -1151,15 +1151,10 @@ class MuseDriver {
           a: await p.locator(SELECTORS.assistant).count(),
           u: await p.locator(SELECTORS.user).count(),
         })
-        if (wantUuid) {
-          // Baseline from _openChat's assistant count; DOM count scans
-          // on a heavy thread widen the redirect window. userBefore
-          // undefined -> wait uses count-slice window + digest proof.
-          before = this._lastDeltaCount || 0
-          userBefore = undefined
-        } else {
-          ;({ a: before, u: userBefore } = await countBoth())
-        }
+        // Single count scan even on targeted path: _lastDeltaCount can
+        // be 0 on a virtualised transcript and the wait then returns
+        // the PREVIOUS reply as fresh (live drill 2026-12-22).
+        ;({ a: before, u: userBefore } = await countBoth())
         let stablePolls = 0
         // Targeted path: _openChat already settled on this thread, one
         // count is the baseline; stable-polling widens the move window.
