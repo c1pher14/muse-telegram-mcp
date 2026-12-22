@@ -76,3 +76,76 @@ await assert.rejects(
 )
 
 console.log('test_thread_landing: all assertions passed')
+
+// --- submitOnTargetThread: navigation away mid-send recovers ---
+import { submitOnTargetThread } from './muse-driver.mjs'
+{
+  // Attempt 1 lands target then page moves to main during typing;
+  // attempt 2 re-opens target. Submit only ever on target.
+  let url = TARGET
+  let submits = 0
+  const r = await submitOnTargetThread({
+    targetUuid: UUID, getUrl: () => url,
+    prepare: async (attempt) => { url = attempt === 1 ? MAIN : TARGET },
+    submit: async () => { submits++; assert.equal(url, TARGET) },
+  })
+  assert.equal(r.attempt, 2)
+  assert.equal(submits, 1)
+}
+{
+  // Stuck-busy prepare error (reload forbidden) retries, then submits.
+  let url = TARGET
+  let submits = 0
+  const r = await submitOnTargetThread({
+    targetUuid: UUID, getUrl: () => url,
+    prepare: async (attempt) => {
+      if (attempt === 1) throw new Error('composer aria-busy stuck at true — refusing reload')
+    },
+    submit: async () => { submits++ },
+  })
+  assert.equal(r.attempt, 2)
+  assert.equal(submits, 1)
+}
+{
+  // Page never returns to target: bounded, submit never called.
+  let submits = 0
+  await assert.rejects(
+    submitOnTargetThread({
+      targetUuid: UUID, getUrl: () => MAIN,
+      prepare: async () => {},
+      submit: async () => { submits++ },
+      attempts: 3,
+    }),
+    /refusing to submit ambient/,
+  )
+  assert.equal(submits, 0)
+}
+{
+  // Non-retryable prepare error (auth) fails loud, no retry.
+  let prepares = 0
+  await assert.rejects(
+    submitOnTargetThread({
+      targetUuid: UUID, getUrl: () => TARGET,
+      prepare: async () => { prepares++; throw new Error('not logged in') },
+      submit: async () => {},
+    }),
+    /not logged in/,
+  )
+  assert.equal(prepares, 1)
+}
+console.log('test_thread_landing submit-retry: all assertions passed')
+
+// Relay/approval reads during a locked send never navigate/relaunch.
+{
+  const { driver } = await import('./muse-driver.mjs')
+  driver._navLock = 1
+  try {
+    await assert.rejects(driver._readDelta(), /deferred: send in progress/)
+    await assert.rejects(driver._getApproval(), /deferred: send in progress/)
+    const rec = await driver.recover()
+    assert.equal(rec.action, 'deferred_send_in_progress')
+  } finally {
+    driver._navLock = 0
+  }
+}
+console.log('test_thread_landing nav-lock: all assertions passed')

@@ -203,6 +203,48 @@ export async function ensureLandedThread({
   )
 }
 
+/**
+ * Bounded verify-retry for a targeted submit (live 2026-12-22: send
+ * landed on the dedicated thread, then the page moved to main during
+ * the baseline/typing window — waitForComposer's stuck-busy reload
+ * redirects /thread/<uuid> to main). prepare() runs open+baseline+
+ * type; if the landed thread no longer matches before Enter, retry
+ * prepare() (re-open, re-baseline, retype) up to attempts, then fail
+ * loud. submit() is only ever called on the verified target.
+ */
+export async function submitOnTargetThread({
+  targetUuid, getUrl, prepare, submit, attempts = 3, onRetry = null,
+} = {}) {
+  const want = String(targetUuid || '').toLowerCase()
+  if (!want) throw new Error('submitOnTargetThread called without a target thread UUID')
+  let landed = null
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    let prepared
+    try {
+      prepared = await prepare(attempt)
+    } catch (e) {
+      // Stuck-composer / moved-off-target during prepare is retryable:
+      // re-opening the target is the recovery (reload is forbidden —
+      // it redirects to main). Anything else fails loud immediately.
+      try { landed = getUrl() } catch { landed = null }
+      const retryable = threadUuidFromUrl(landed) !== want
+        || /aria-busy stuck|wrong thread|refusing to submit ambient/i.test(String((e && e.message) || e))
+      if (!retryable || attempt === attempts) throw e
+      if (onRetry) onRetry({ attempt, landed, targetUuid: want, error: e })
+      continue
+    }
+    try { landed = getUrl() } catch { landed = null }
+    if (threadUuidFromUrl(landed) === want) {
+      await submit(prepared)
+      return { attempt, landed, prepared }
+    }
+    if (onRetry) onRetry({ attempt, landed, targetUuid: want })
+  }
+  throw new Error(
+    `chat switch landed on wrong thread before submit: target ${want}, landed ${landed || '(unknown)'} — refusing to submit ambient`,
+  )
+}
+
 export const promptDigest = (text) => {
   let t = String(text || '').trim()
   // Strip trailing reaction/emoji + whitespace runs: the app renders
@@ -416,6 +458,7 @@ class MuseDriver {
     this._pending = null // {before, t0} of the most recent send(), consumed by waitForReply()
     this._lastDeltaCount = 0 // assistant-message count at the last read; readDelta() returns what came after
     this._pageCrashed = false // set by the page 'crash' event; a crashed target is not closed, so isRunning must check it
+    this._navLock = 0 // >0 while a send is between open and submit; reload/recover navigation is forbidden
     this._sentPromptDigests = new Set() // sha256 digests of prompts sent via _send (shim-origin); a user message whose digest is NOT here was typed in the browser
   }
 
@@ -664,6 +707,13 @@ class MuseDriver {
    *  relaunch against the same persistent profile. Escalate a real
    *  logout only when the auth check still fails after relaunch. */
   async recover() {
+    // Never reload/relaunch mid-send: reload of /thread/<uuid>
+    // redirects to main and would move a targeted turn ambient
+    // (live 2026-12-22). The send's own verify-retry owns recovery.
+    if (this._navLock > 0) {
+      const st = await this.status().catch(() => ({}))
+      return { ...st, recovered: false, action: 'deferred_send_in_progress', escalate: false }
+    }
     const before = await this.status().catch(() => null)
     if (before && before.loggedIn && before.composerReady) {
       return { ...before, recovered: true, action: 'none', escalate: false }
@@ -833,7 +883,11 @@ class MuseDriver {
     return { ok: true, count: payloads.length }
   }
 
-  async waitForComposer(timeoutMs = 90000) {
+  async waitForComposer(timeoutMs = 90000, { allowReload = true } = {}) {
+    // Reloading /thread/<uuid> redirects to main: under a targeted
+    // send (nav lock) reload is forbidden, stuck states throw so the
+    // send retry loop can re-open the target instead.
+    if (this._navLock > 0) allowReload = false
     const p = await this.requirePage()
     try {
       await p.locator(SELECTORS.editor).first().waitFor({ state: 'visible', timeout: timeoutMs })
@@ -842,6 +896,7 @@ class MuseDriver {
       // (spinning renderer, stalled load) so the composer never appears and
       // every send then fails the same way until a manual service restart.
       // Reload once and retry once so a wedged tab heals itself.
+      if (!allowReload) throw e
       try { await p.reload({ waitUntil: 'domcontentloaded', timeout: 30000 }) } catch {}
       await p.locator(SELECTORS.editor).first().waitFor({ state: 'visible', timeout: timeoutMs })
     }
@@ -865,6 +920,7 @@ class MuseDriver {
       /* composer root optional */
     }
     if (stuckBusy) {
+      if (!allowReload) throw new Error('composer aria-busy stuck at true — refusing reload under targeted send (reload would redirect to main)')
       try { await p.reload({ waitUntil: 'domcontentloaded', timeout: 30000 }) } catch {}
       // intentional: like the Dec 8 path above, a failed re-wait propagates
       await p.locator(SELECTORS.editor).first().waitFor({ state: 'visible', timeout: timeoutMs })
@@ -931,114 +987,138 @@ class MuseDriver {
     ;({ chat, newThread } = normalizeChatTarget(chat, newThread))
     const hasFiles = Array.isArray(files) && files.length > 0
     if ((!prompt || !prompt.trim()) && !hasFiles) throw new Error('prompt is empty')
-    const p = await this.requirePage()
+    let p = null
+    let before = 0
+    let userBefore = 0
+    let t0 = Date.now()
+    let hadContent = false
     const wantUuid = newThread ? null : targetThreadUuid(chat)
-    if (newThread) await this._newChat()
-    else if (chat !== undefined && chat !== null && chat !== '') await this._openChat(chat)
-    else await this.gotoApp()
-    // Isolation guard: a UUID-targeted turn must be on that exact
-    // thread before anything is typed. _openChat already asserts, but
-    // a late SPA redirect can still move the page afterwards — retry
-    // the open once, then fail loud instead of submitting ambient.
-    if (wantUuid && threadUuidFromUrl(p.url()) !== wantUuid) {
-      await this._openChat(chat)
-      await ensureLandedThread({
-        targetUuid: wantUuid, getUrl: () => p.url(), attempts: 1, waitMs: 2000,
-      })
-    }
-    console.log(`[muse-driver] send landed=${p.url()} target=${chat !== undefined ? chat : 'current'} newThread=${newThread}`)
+    // Navigation lock open->submit: no reload/recover may move the
+    // page while a targeted send is baselining/typing (live
+    // 2026-12-22 stuck-busy reload redirected to main). If the page
+    // still moves (SPA redirect), verify-retry re-opens the target,
+    // re-baselines and retypes — Enter only on the verified thread.
+    this._navLock++
     try {
-      await this.waitForComposer()
-    } catch (e) {
-      // 2026-12-08 (Dex outage): a logged-out session never renders a
-      // composer, so without this the failure always presents as a bare
-      // 90 s timeout and the real cause stays hidden. Probe auth and say
-      // so plainly when the session is definitively logged out.
-      const auth = await this.checkAuth().catch(() => null)
-      if (auth && auth.status !== 0 && !auth.ok) {
-        throw new Error('Muse session is not logged in (auth check failed) - re-authentication needed before turns can run')
+      const prepare = async (attempt) => {
+        if (attempt > 1) console.log(`[muse-driver] send retry attempt=${attempt} target=${chat} landed=${p ? p.url() : '(none)'}`)
+        p = await this.requirePage()
+        if (newThread) await this._newChat()
+        else if (chat !== undefined && chat !== null && chat !== '') await this._openChat(chat)
+        else await this.gotoApp()
+        // Isolation guard: a UUID-targeted turn must be on that exact
+        // thread before anything is typed. _openChat already asserts, but
+        // a late SPA redirect can still move the page afterwards — retry
+        // the open once, then fail loud instead of submitting ambient.
+        if (wantUuid && threadUuidFromUrl(p.url()) !== wantUuid) {
+          await this._openChat(chat)
+          await ensureLandedThread({
+            targetUuid: wantUuid, getUrl: () => p.url(), attempts: 1, waitMs: 2000,
+          })
+        }
+        console.log(`[muse-driver] send landed=${p.url()} target=${chat !== undefined ? chat : 'current'} newThread=${newThread}`)
+        try {
+          await this.waitForComposer()
+        } catch (e) {
+          // 2026-12-08 (Dex outage): a logged-out session never renders a
+          // composer, so without this the failure always presents as a bare
+          // 90 s timeout and the real cause stays hidden. Probe auth and say
+          // so plainly when the session is definitively logged out.
+          const auth = await this.checkAuth().catch(() => null)
+          if (auth && auth.status !== 0 && !auth.ok) {
+            throw new Error('Muse session is not logged in (auth check failed) - re-authentication needed before turns can run')
+          }
+          throw e
+        }
+
+        // Cold-start readiness gate (2026-11-30): a visible composer is not
+        // proof of a live session — on an expired login the page shows a
+        // login wall instead. Refuse to type into a logged-out page: a
+        // definitive auth failure here is a re-auth job for the owner, not
+        // something a retry will fix. A probe that itself errors (status 0)
+        // is treated as unknown, not as logged-out.
+        const auth = await this.checkAuth().catch(() => null)
+        if (auth && auth.status !== 0 && !auth.ok) {
+          throw new Error('Muse session is not logged in (auth check failed) — re-authentication needed before turns can run')
+        }
+
+        // Clear any transient error notice.
+        this.lastError = null
+
+        // Attach images/videos/files (if any) before typing the prompt.
+        if (hasFiles) {
+          const payloads = await this._toFilePayloads(files)
+          if (payloads.length) {
+            await p.locator(SELECTORS.fileInput).first().setInputFiles(payloads)
+            await sleep(800) // let the app ingest + preview the attachment(s)
+          }
+        }
+
+        // Baseline: how many user/assistant messages exist BEFORE this prompt.
+        // On a cold browser the transcript may still be rendering when the
+        // composer appears, so a count taken too early undercounts — and the
+        // old messages that render afterwards then look like a fresh reply
+        // (seen live 2026-11-16: a warm-up completion returned a stale
+        // scheduled-task card instead of the reply). Wait until BOTH counts
+        // are stable for two consecutive polls (1 s of quiet) before taking
+        // the baseline; a single stable read is not enough — the transcript
+        // can render in bursts with >500 ms gaps between batches.
+        const countBoth = async () => ({
+          a: await p.locator(SELECTORS.assistant).count(),
+          u: await p.locator(SELECTORS.user).count(),
+        })
+        ;({ a: before, u: userBefore } = await countBoth())
+        let stablePolls = 0
+        for (let i = 0; i < 10 && stablePolls < 2; i++) {
+          await sleep(500)
+          const n = await countBoth()
+          if (n.a === before && n.u === userBefore) stablePolls++
+          else { before = n.a; userBefore = n.u; stablePolls = 0 }
+        }
+
+        // Focus + fill the composer. insertText is O(1) for big prompts;
+        // fall back to per-key typing if the editor ignores it.
+        const editor = p.locator(SELECTORS.editor).first()
+        await editor.click()
+        await p.keyboard.press('Control+A').catch(() => {})
+        await p.keyboard.press('Delete').catch(() => {})
+        try { if (prompt) await p.keyboard.insertText(prompt) } catch { /* fall back below */ }
+        await sleep(120)
+        if (prompt && !(await this.composerText()).trim()) {
+          await p.keyboard.type(prompt, { delay: 1 })
+        }
+        await sleep(150)
+
+        t0 = Date.now()
+        // Did the prompt actually land in the composer? An empty composer
+        // after a failed type is NOT a sent message — the old confirmation
+        // below treated it as one (long-turn live test 2026-11-20: cold
+        // browser + new thread, typing went nowhere, composer stayed empty,
+        // _send reported sent=true and the wait then failed the prompt check).
+        const hadText = (await this.composerText()).trim().length > 0
+        // A files-only message has no text but IS content: without this the
+        // loop below only marks it sent when the stop button is observed, and
+        // a fast reply means the send button gets clicked a second time.
+        hadContent = hadText || hasFiles
+        return { before, userBefore, t0, hadContent }
       }
-      throw e
-    }
-
-    // Cold-start readiness gate (2026-11-30): a visible composer is not
-    // proof of a live session — on an expired login the page shows a
-    // login wall instead. Refuse to type into a logged-out page: a
-    // definitive auth failure here is a re-auth job for the owner, not
-    // something a retry will fix. A probe that itself errors (status 0)
-    // is treated as unknown, not as logged-out.
-    const auth = await this.checkAuth().catch(() => null)
-    if (auth && auth.status !== 0 && !auth.ok) {
-      throw new Error('Muse session is not logged in (auth check failed) — re-authentication needed before turns can run')
-    }
-
-    // Clear any transient error notice.
-    this.lastError = null
-
-    // Attach images/videos/files (if any) before typing the prompt.
-    if (hasFiles) {
-      const payloads = await this._toFilePayloads(files)
-      if (payloads.length) {
-        await p.locator(SELECTORS.fileInput).first().setInputFiles(payloads)
-        await sleep(800) // let the app ingest + preview the attachment(s)
+      if (wantUuid) {
+        await submitOnTargetThread({
+          targetUuid: wantUuid,
+          getUrl: () => p.url(),
+          prepare,
+          submit: async () => { await p.keyboard.press('Enter') },
+          attempts: 3,
+          onRetry: ({ attempt, landed }) => console.log(
+            `[muse-driver] send moved off target attempt=${attempt} landed=${landed} — re-opening target, refusing ambient submit`),
+        })
+      } else {
+        await prepare(1)
+        await p.keyboard.press('Enter')
       }
+    } finally {
+      this._navLock--
     }
-
-    // Baseline: how many user/assistant messages exist BEFORE this prompt.
-    // On a cold browser the transcript may still be rendering when the
-    // composer appears, so a count taken too early undercounts — and the
-    // old messages that render afterwards then look like a fresh reply
-    // (seen live 2026-11-16: a warm-up completion returned a stale
-    // scheduled-task card instead of the reply). Wait until BOTH counts
-    // are stable for two consecutive polls (1 s of quiet) before taking
-    // the baseline; a single stable read is not enough — the transcript
-    // can render in bursts with >500 ms gaps between batches.
-    const countBoth = async () => ({
-      a: await p.locator(SELECTORS.assistant).count(),
-      u: await p.locator(SELECTORS.user).count(),
-    })
-    let { a: before, u: userBefore } = await countBoth()
-    let stablePolls = 0
-    for (let i = 0; i < 10 && stablePolls < 2; i++) {
-      await sleep(500)
-      const n = await countBoth()
-      if (n.a === before && n.u === userBefore) stablePolls++
-      else { before = n.a; userBefore = n.u; stablePolls = 0 }
-    }
-
-    // Focus + fill the composer. insertText is O(1) for big prompts;
-    // fall back to per-key typing if the editor ignores it.
-    const editor = p.locator(SELECTORS.editor).first()
-    await editor.click()
-    await p.keyboard.press('Control+A').catch(() => {})
-    await p.keyboard.press('Delete').catch(() => {})
-    try { if (prompt) await p.keyboard.insertText(prompt) } catch { /* fall back below */ }
-    await sleep(120)
-    if (prompt && !(await this.composerText()).trim()) {
-      await p.keyboard.type(prompt, { delay: 1 })
-    }
-    await sleep(150)
-
-    const t0 = Date.now()
-    // Did the prompt actually land in the composer? An empty composer
-    // after a failed type is NOT a sent message — the old confirmation
-    // below treated it as one (long-turn live test 2026-11-20: cold
-    // browser + new thread, typing went nowhere, composer stayed empty,
-    // _send reported sent=true and the wait then failed the prompt check).
-    const hadText = (await this.composerText()).trim().length > 0
-    // A files-only message has no text but IS content: without this the
-    // loop below only marks it sent when the stop button is observed, and
-    // a fast reply means the send button gets clicked a second time.
-    const hadContent = hadText || hasFiles
-    // Final pre-submit assertion: if the page moved off the target
-    // thread while typing/baselining, do NOT press Enter into the
-    // wrong (possibly main) chat.
-    if (wantUuid && threadUuidFromUrl(p.url()) !== wantUuid) {
-      throw new Error(
-        `chat switch landed on wrong thread before submit: target ${wantUuid}, landed ${p.url()} — refusing to submit ambient`,
-      )
-    }
-    await p.keyboard.press('Enter')
 
     // Confirm the message actually left the composer; else click the send action.
     let sent = false
@@ -1351,6 +1431,12 @@ class MuseDriver {
   }
 
   async _readDelta() {
+    // Relay poll during a targeted send must never navigate: scrape
+    // only. If the page died mid-send, defer — relaunch+gotoApp here
+    // would move the send ambient; the send path owns recovery.
+    if (this._navLock > 0 && !this.isRunning()) {
+      throw new Error('delta read deferred: send in progress and page not running')
+    }
     try {
       return await this._readDeltaOnce()
     } catch (e) {
@@ -1427,6 +1513,9 @@ class MuseDriver {
   }
 
   async _getApproval() {
+    if (this._navLock > 0 && !this.isRunning()) {
+      throw new Error('approval read deferred: send in progress and page not running')
+    }
     const p = await this.requirePage()
     const found = await p.evaluate((sel) => {
       const cards = [...document.querySelectorAll(sel)].reverse()
@@ -2525,7 +2614,7 @@ class MuseDriver {
         onAttempt: ({ attempt, landed }) => console.log(
           `[muse-driver] openChat target=${targetUuid} attempt=${attempt} landed=${landed}`),
       })
-      await this.waitForComposer()
+      await this.waitForComposer(90000, { allowReload: false })
       if (threadUuidFromUrl(p.url()) !== targetUuid) {
         throw new Error(
           `chat switch landed on wrong thread after composer ready: target ${targetUuid}, landed ${p.url()} — refusing to submit ambient`,
