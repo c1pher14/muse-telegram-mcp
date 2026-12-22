@@ -1383,7 +1383,7 @@ class MuseDriver {
         if (!(await guardTarget())) return deadResult()
         await this._scrollToNewest(p)
         await sleep(300)
-        if ((await p.locator(SELECTORS.user).count()) > startUser) { promptSeen = true; break }
+        if (startUser > 0 && (await p.locator(SELECTORS.user).count()) > startUser) { promptSeen = true; break }
         if (sentDigest && (await p.locator(SELECTORS.user).count()) > 0) {
           const lastUserText = await p.locator(SELECTORS.user).last().evaluate((el) => (el.innerText || '').replace(/^(You:|User message:)\s*/i, '').trim()).catch(() => '')
           if (lastUserText && promptDigest(lastUserText) === sentDigest) { promptSeen = true; break }
@@ -1425,8 +1425,18 @@ class MuseDriver {
       )
     }
 
+    const sentDigest2 = pendingPrompt.promptDigest || (pendingPrompt.prompt ? promptDigest(pendingPrompt.prompt) : null)
     while (Date.now() < deadline) {
       if (!(await guardTarget())) return deadResult()
+      if (sentDigest2) {
+        const lastUserText = await p.locator(SELECTORS.user).last()
+          .evaluate((el) => (el.innerText || '').replace(/^(You:|User message:)\s*/i, '').trim()).catch(() => '')
+        if (!lastUserText || promptDigest(lastUserText) !== sentDigest2) {
+          await this._scrollToNewest(p).catch(() => {})
+          await sleep(300)
+          continue
+        }
+      }
       // count() returns 1 for a mounted-but-hidden button; isVisible()
       // is the actual "is a turn running" signal.
       const stop = await p.locator(SELECTORS.stopButton).first().isVisible().catch(() => false)
