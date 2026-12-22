@@ -1079,12 +1079,17 @@ class TypingHeartbeat:
 
     def _run(self):
         while not self._stop.wait(self.refresh_s):
-            if not self.alive():
+            if self._stop.is_set() or not self.alive():
                 return
             self._send()
 
     def stop(self):
         self._stop.set()
+        thread = self._thread
+        # Wait for any in-flight refresh to finish so no typing action
+        # can land after stop() returns.
+        if thread is not None and thread is not threading.current_thread():
+            thread.join()
 
 
 def muse_chat(prompt, timeout=300, new_thread=False, chat=None, files=None, state=None, retries=2):
